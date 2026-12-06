@@ -1,38 +1,43 @@
-# NetMapper configuration. Copy to netmapper.toml and adjust.
-# No passwords live in this file: they come from the env var named in
-# password_env, from NETMAPPER_PASSWORD, or from an interactive getpass prompt.
+# netmapper.toml - optional. Everything here has a working default.
+#
+# Put this file next to where you run netmapper, or at
+# ~/.config/netmapper/netmapper.toml. Name it netmapper.toml.
+#
+# There is no password in this file, and netmapper refuses to start if it finds
+# one: the password comes from NETMAPPER_PASSWORD or from the prompt, and is
+# never written to disk (decision 0021).
 
-[defaults]
-depth = 3            # max hops from the seed devices
-workers = 10         # concurrent device sessions
-max_devices = 200    # hard cap per discovery run
-arp_limit = 30       # max ARP-only neighbor candidates per device
-runs_dir = "runs"    # where snapshots are stored
+# The switch to start from, if you would rather not type it every time.
+seed = "gx-11-s72-p1"
 
-[profiles.lab]
-username = "admin"                       # omit -> NETMAPPER_USERNAME or prompt
-password_env = "NETMAPPER_LAB_PASSWORD"  # omit -> NETMAPPER_PASSWORD or getpass
-ssh_port = 22
-ssh_timeout = 15
+# Where runs are kept. One directory per run, holding run.json and whatever was
+# rendered from it.
+plans = "plans"
 
-[profiles.lab.snmp]
-version = "v2c"                          # v2c | v3
-community_env = "NETMAPPER_LAB_COMMUNITY"
+# Sessions at a time. Four is deliberate: netmapper runs under your own
+# credentials, and 150 logins from one host in forty seconds is what a sweep
+# looks like to a SOC. Raise it only if you know that is fine today.
+workers = 4
 
-[profiles.prod]
-username = "netmapper-ro"
-password_env = "NETMAPPER_PROD_PASSWORD"
+# Seconds each session waits before it opens. 0 is off. With workers = 4 and
+# pace = 1.0 the run opens at most four sessions a second.
+pace = 0.0
 
-[profiles.prod.snmp]
-version = "v3"
-v3_user = "netmapper"
-v3_auth_proto = "sha"                    # sha | md5 | none
-v3_priv_proto = "aes128"                 # aes128 | des | none
-v3_auth_key_env = "NETMAPPER_SNMP_AUTH"
-v3_priv_key_env = "NETMAPPER_SNMP_PRIV"
+# A guard against a runaway crawl. It counts sessions, not nodes.
+max_sessions = 500
 
-[seeds.core]
-ips = ["10.0.0.1", "10.0.0.2"]
+# A local copy of the IEEE OUI file, if you have one. Without it netmapper uses
+# its own short table (data/oui.tsv) and leaves a vendor blank rather than
+# guessing. Nothing is ever fetched.
+# oui_file = "/opt/netmapper/oui.csv"
 
-[seeds.dc2]
-ips = ["10.64.0.1"]
+# Site names. Without these a site is the first two segments of the host name,
+# so gx-11-s72-p1 lands at "gx-11" - which works, but reads worse on a plan.
+# Patterns are globs against the short host name, tried in order.
+[[site]]
+name = "Frankfurt DC1"
+patterns = ["gx-11-*", "gx-12-*"]
+
+[[site]]
+name = "Lab"
+patterns = ["fe-0*"]

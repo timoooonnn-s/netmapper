@@ -1,0 +1,97 @@
+"""`netmapper find`, walking the lab's fabric the way the FDB says to (0008).
+
+The lab's VLAN 4000 has fe-02's own interface MAC learned on fe-01 with
+`TUNNEL fe-02` against it, which is the whole mechanism in one row: the first
+switch asked does not have the device, it has a pointer to the switch that does.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pytest
+from conftest import Estate
+
+from netmapper.collect import Discovery
+from netmapper.locate import Locator
+from netmapper.model import Plan
+
+LAB = {
+    "10.99.0.11": "fe-9.4-gns3-lab6-fe-01",
+    "10.99.0.12": "fe-9.4-gns3-lab6-fe-02",
+    "10.99.0.13": "fe-9.4-gns3-lab6-fe-03",
+    "10.99.0.14": "fe-9.4-gns3-lab6-fe-04",
+}
+FE02_INTERFACE_MAC = "0c:e7:42:7f:01:01"
+FE02_INTERFACE_IP = "192.168.255.2"
+
+BuildEstate = Callable[..., Estate]
+
+
+@pytest.fixture
+def lab(estate: BuildEstate) -> Estate:
+    return estate(dict(LAB))
+
+
+@pytest.fixture
+def plan(lab: Estate) -> Plan:
+    discovered = Discovery(lab).run("10.99.0.11")
+    lab.sessions.clear()  # the find's own sessions, from here on
+    return discovered
+
+
+def test_a_mac_is_followed_through_the_fabric(plan: Plan, lab: Estate) -> None:
+    answer = Locator(plan=plan, dialler=lab).find(FE02_INTERFACE_MAC)
+    assert answer.mac == FE02_INTERFACE_MAC
+    assert answer.asked == ["fe-01", "fe-02"]  # the tunnel said where to go
+    assert answer.found
+    best = answer.best
+    assert best is not None
+    assert best.device_label == "fe-02"
+    assert best.learned_locally
+    assert best.hops == ("fe-01", "fe-02")
+    assert any("behind fe-02" in note for note in answer.notes)
+
+
+def test_an_address_becomes_a_mac_in_arp_first(plan: Plan, lab: Estate) -> None:
+    answer = Locator(plan=plan, dialler=lab).find(FE02_INTERFACE_IP)
+    assert answer.mac == FE02_INTERFACE_MAC
+    assert any("is 0c:e7:42:7f:01:01" in note for note in answer.notes)
+    assert answer.found
+
+
+def test_a_find_is_two_or_three_sessions_not_a_sweep(plan: Plan, lab: Estate) -> None:
+    Locator(plan=plan, dialler=lab).find(FE02_INTERFACE_MAC)
+    assert len(lab.dialled) <= 3
+
+
+def test_a_mac_nobody_has_seen_says_where_it_looked(plan: Plan, lab: Estate) -> None:
+    answer = Locator(plan=plan, dialler=lab).find("00:11:22:33:44:55")
+    assert not answer.found
+    assert sorted(answer.asked) == ["fe-01", "fe-02", "fe-03", "fe-04"]
+    assert all("is in neither FDB" in note for note in answer.notes if "FDB" in note)
+
+
+def test_a_session_budget_stops_a_find(plan: Plan, lab: Estate) -> None:
+    answer = Locator(plan=plan, dialler=lab, max_sessions=2).find("00:11:22:33:44:55")
+    assert len(answer.asked) == 2
+    assert any("stopped after 2 sessions" in note for note in answer.notes)
+
+
+def test_a_reference_that_is_neither_is_refused(plan: Plan, lab: Estate) -> None:
+    answer = Locator(plan=plan, dialler=lab, resolve_names=False).find("not-a-thing")
+    assert not answer.found
+    assert not lab.dialled
+    assert "is not a MAC or an address" in answer.notes[0]
+
+
+def test_the_device_to_start_from_can_be_named(plan: Plan, lab: Estate) -> None:
+    answer = Locator(plan=plan, dialler=lab).find("00:11:22:33:44:55", start="fe-03")
+    assert answer.asked[0] == "fe-03"
+
+
+def test_find_does_not_write_to_the_plan(plan: Plan, lab: Estate) -> None:
+    """A stored run is evidence of when it was made; find must not edit it."""
+    before = {device.id: list(device.problems) for device in plan.devices.values()}
+    Locator(plan=plan, dialler=lab).find(FE02_INTERFACE_MAC)
+    assert {device.id: device.problems for device in plan.devices.values()} == before

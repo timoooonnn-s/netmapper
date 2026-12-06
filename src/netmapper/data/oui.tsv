@@ -1,0 +1,28 @@
+# MAC prefix -> vendor, for the plan's "seen but not read" nodes (decision 0005).
+#
+# SHORT ON PURPOSE. A vendor guessed wrong on a network plan is worse than an
+# honest blank, so this holds only prefixes worth being confident about, and
+# anything missing comes back empty rather than approximated.
+#
+# The real answer is the IEEE registry. Download oui.csv or oui.txt once by
+# hand and set `oui_file` in netmapper.toml; this table is then only the
+# fallback. The tool never fetches it - nothing here calls out (DESIGN 9).
+#
+# Adding a row: check the prefix against the IEEE registry first, and put the
+# organisation name as the registry spells it. One tab between the columns.
+#
+# prefix	vendor
+00:04:96	Extreme Networks
+00:00:81	Bay Networks (Nortel/Avaya lineage)
+00:1b:4f	Avaya
+00:05:85	Juniper Networks
+00:00:0c	Cisco Systems
+00:50:56	VMware
+00:0c:29	VMware
+00:05:69	VMware
+00:1c:14	VMware
+08:00:0f	Mitel
+00:00:74	Ricoh
+00:c0:b7	American Power Conversion
+b8:27:eb	Raspberry Pi Foundation
+dc:a6:32	Raspberry Pi Trading

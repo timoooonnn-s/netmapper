@@ -1,0 +1,128 @@
+"""What a platform has to produce, and the contract it reads a device through.
+
+A platform does one job: given an open session to one device, fill in a `Device`
+and list what that device claims is attached to it. It resolves nothing - it has
+no idea whether the neighbour it just read about is a device netmapper knows.
+Turning claims into links is `collect`'s job, once every device has been read.
+
+The session itself comes from `fabric-weft[session]` (decision 0020); netmapper
+declares only the shape it needs, below.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Protocol, runtime_checkable
+
+from ..model import Device, Source
+
+
+@runtime_checkable
+class Runner(Protocol):
+    """The session contract, as `switch-migrator`'s `BaseRunner` defines it.
+
+    netmapper implements none of this. The live runner, the replaying runner and
+    the read-only guard all live in the shared library; the tests use a
+    replaying fake. Keeping the surface this small is what makes that true.
+    """
+
+    name: str
+
+    def run(self, command: str) -> str: ...
+    def close(self) -> None: ...
+
+
+@dataclass
+class Claim:
+    """One device's assertion that something sits on one of its ports.
+
+    Carries whatever identified the far end - a system id, a host name, an
+    address, a MAC - because which of those is available depends entirely on the
+    source, and `collect` resolves against all of them.
+    """
+
+    source: Source
+    local_port: str = ""
+    remote_system_id: str = ""
+    remote_name: str = ""
+    remote_address: str = ""
+    remote_mac: str = ""
+    remote_port: str = ""
+    remote_description: str = ""
+    # What the far end says it is - LLDP's `Br / Rt`. Not stored on the plan:
+    # `collect` reads it to decide whether a session is worth attempting at all,
+    # so a printer that speaks LLDP is never dialled (0006 stage 2).
+    remote_capabilities: str = ""
+    vrf: str = ""  # for a next-hop claim: which routing instance it was in
+    tags: tuple[str, ...] = ()
+    adjacency_state: str = ""
+    bundle_id: int | None = None
+    speed_mbps: int | None = None
+
+    def identifies_anything(self) -> bool:
+        return bool(
+            self.remote_system_id or self.remote_name or self.remote_address or self.remote_mac
+        )
+
+
+@dataclass(frozen=True)
+class FabricMember:
+    """A node the fabric's own database knows about.
+
+    This is the whole point of decision 0006: read from one switch, and every
+    member of the SPB fabric is named before anything is crawled.
+    """
+
+    system_id: str
+    host_name: str = ""
+    nickname: str = ""
+    area: str = ""
+
+
+@dataclass
+class Collected:
+    """Everything one session produced."""
+
+    device: Device
+    claims: list[Claim] = field(default_factory=list)
+    fabric_members: list[FabricMember] = field(default_factory=list)
+
+
+class Platform(Protocol):
+    """A platform netmapper can read."""
+
+    key: str
+    netmiko_device_type: str
+
+    def identifies(self, banner: str) -> bool:
+        """True when this platform recognises itself in a `show sys-info` reply."""
+        ...
+
+    def collect(self, runner: Runner, device: Device, *, deep: bool) -> Collected:
+        """Read one device. `deep` asks for the fabric-wide tables as well.
+
+        Must not raise for a command the device refused: a platform records the
+        problem on the device and carries on, because a plan with one missing
+        table beats no plan (and every gap is drawn, decision 0013).
+        """
+        ...
+
+
+def collect_steps(
+    runner: Runner,
+    device: Device,
+    steps: Sequence[tuple[str, str]],
+) -> dict[str, str]:
+    """Run `(label, command)` pairs, keeping the text of each that worked.
+
+    One refused or broken command never stops the rest - it lands in
+    `device.problems`, which the plan shows on that device rather than hiding.
+    """
+    output: dict[str, str] = {}
+    for label, command in steps:
+        try:
+            output[label] = runner.run(command)
+        except Exception as exc:
+            device.problems.append(f"{command}: {exc}")
+    return output

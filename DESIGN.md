@@ -1,194 +1,194 @@
-# NetMapper — Design Paper
+# NetMapper - architecture
 
-*Network topology discovery, visualization, and troubleshooting — built VOSS-first.*
+*A network plan of an Extreme Fabric Engine network, drawn from the network itself.*
 
-**Status:** awaiting go-ahead before implementation. Nothing below is coded yet.
+**Status:** rebuilt and complete for Fabric Engine. Discovery, the four layers,
+all four renderers, `find`, `drift`, `--anonymize` and the jump-host bundle are
+written and tested against real captures. The one thing missing is live
+sessions: netmapper writes no SSH of its own and waits on `fabric-weft[session]`
+(0020), so today it reads replayed captures and stored runs, and says in one
+sentence what to install the moment it is asked to dial. Every choice below has
+a record in [docs/decisions/](docs/decisions/); the numbers in brackets point at
+it. Read [0001](docs/decisions/0001-rebuild.md) for why the first one went, and
+[QUESTIONS.md](QUESTIONS.md) for what is waiting on an answer.
 
 ---
 
-## 1. What it is
+## 1. What it is for
 
-NetMapper is a **read-only** Python CLI tool. You give it one or more seed devices
-(management IPs) and a credential profile. It logs in, asks each device who its
-neighbors are (LLDP first, then FDB, routing table, ARP, ICMP as decreasing-trust
-sources), and recursively walks outward up to a configurable depth. The result is a
-topology graph that can be viewed in the terminal, opened as an interactive HTML
-page, analyzed for problems, and exported.
+**Seeing how the network devices are connected** - and having that picture be
+current, because it was generated from the devices this morning rather than
+drawn by hand two years ago. (0013)
 
-**Primary platform: Extreme VSP/VOSS.** Everything else (Extreme Universal/EXOS,
-Juniper, FortiGate, Check Point, generic fallback) is supported but thinner.
+You give it one switch. It logs in read-only, learns the whole fabric from that
+one session, expands outward over LLDP, and writes a plan: one interactive HTML
+file and one editable `.drawio` file, per site.
 
-## 2. Guiding constraints (agreed with you)
+It takes **nothing but credentials and a seed** - no DCIM, no IPAM, no
+inventory export. A plan you cannot produce without someone else's export is a
+plan you cannot produce on the day you need one. (0014)
 
-| Decision | Choice |
+Two things keep it worth running between audits:
+
+- **drift** - what changed since the last plan;
+- **find** - which switch and port an end device is on. (0008)
+
+## 2. Constraints
+
+| | |
 |---|---|
-| Complexity budget | A working tool, **not** enterprise software. No servers, no databases, no async framework. |
-| Python | 3.11+ |
-| External libraries | **Three**: `netmiko`, `pysnmp`, `networkx`. Everything else is stdlib. |
-| SSH | Netmiko only (revised from the earlier Scrapli+Netmiko choice — one library covers all five vendors with existing tested drivers, incl. `extreme_vsp`) |
-| SNMP | v2c + v3 (v3 preferred when configured) |
-| Concurrency | `concurrent.futures.ThreadPoolExecutor`, bounded worker count, BFS in depth waves |
-| Storage | JSON snapshot files per run — no database |
-| Credentials | Username from config/env, **password via `getpass` prompt** (or env var for unattended runs). Never written to disk. |
-| Visualization | Single self-contained HTML file, embedded **vanilla JS + SVG**, no CDN/no external JS libs (corporate browser-safe) |
-| CLI | stdlib `argparse` |
-| Models | stdlib `dataclasses` |
-| Config | TOML via stdlib `tomllib` |
+| Read-only | Only `show` commands, enforced in the runner. Forever. (0017) |
+| Python | 3.11+ (the work server) |
+| Dependencies | Only what is already proven in this estate. (0018) |
+| Transport | SSH only. ICMP to tell down from unreadable. No SNMP. (0002) |
+| Parsing | From fabric-weft. None here. (0004) |
+| Sessions | From `fabric-weft[session]`. None here. (0020) |
+| Delivery | `pip install -e .`, or the one-file bundle for a jump host |
+| Credentials | Env or `getpass`. Never on disk. Runs as a person, never scheduled. (0021) |
+| Output | One file per artifact, carried to a Windows notebook by share or download. (0019) |
+| Storage | One JSON snapshot per run. No database. |
+| Scale | 150+ nodes, grouped per site. (0012) |
 
 ## 3. How discovery works
 
 ```
-seeds ──> queue(depth 0)
-            │  ThreadPoolExecutor (default 10 workers)
-            ▼
-   ┌─ per device ────────────────────────────────┐
-   │ 1. fingerprint (SNMP sysObjectID/sysDescr,  │
-   │    else SSH banner) → pick vendor plugin    │
-   │ 2. collect (read-only commands only):       │
-   │      identity, interfaces, LLDP, FDB,       │
-   │      routes, ARP                            │
-   │ 3. emit neighbor candidates with source +   │
-   │    confidence (LLDP 1.0 · FDB 0.7 ·         │
-   │    routes 0.5 · ARP 0.4 · ICMP 0.2)         │
-   └─────────────────────────────────────────────┘
-            │ new mgmt IPs, deduped
-            ▼
-        queue(depth+1)   … until max-depth or nothing new
+one seed
+   │
+   ├─ 1. read it ───────────────────────────────────────────────┐
+   │     show sys-info -> platform                              │
+   │     in an SPB fabric?                                      │
+   │        yes -> show isis lsdb + spbm nick-name              │
+   │               = EVERY fabric member, from this one login   │
+   │                                                            │
+   ├─ 2. read each fabric member directly (bounded pool) ───────┤
+   │     identity, ports, LLDP, IS-IS adjacencies, vIST/SMLT,   │
+   │     MLT, VRFs, routes per VRF                              │
+   │     (no ARP, no FDB: `find` reads those live - 0022)       │
+   │                                                            │
+   ├─ 3. expand by LLDP to what is not in the fabric ───────────┤
+   │     BOSS stackables, Juniper, anything that speaks LLDP    │
+   │                                                            │
+   └─ 4. mark what is left, without expanding into it ──────────┘
+         chassis MAC, LLDP name, ARP address, vendor from the
+         MAC prefix (offline), and which port saw it
 ```
 
-- Devices we can ping but not log into still become graph nodes (classified
-  `unknown`/`endpoint`), they just don't expand further.
-- Failures are recorded per device (auth failed / unreachable / timeout) and
-  become analysis findings, not crashes.
-- Read-only is enforced centrally: the driver base class only sends commands
-  matching an allowlist (`show …`, `display …`, etc.).
+Stage 1 is the point: in a Fabric Connect network **one login to one switch
+gives the whole fabric inventory** before any crawling starts. (0006)
 
-## 4. Vendor plugins
+Every edge carries the source that produced it, so the plan never draws a hint
+as a fact: `isis` and `lldp` are authoritative, `vist` and `mlt` are structural,
+`fdb`, `route` and `arp` are hints. Nothing is on the picture without a reason
+attached, and anything the tool could not resolve is marked as such. (0005)
 
-A plugin is one class implementing a small interface:
+## 4. The plan: one topology, four layers
 
-```python
-class VendorPlugin:
-    def get_identity(...)     # hostname, vendor, model, sw version
-    def get_interfaces(...)
-    def get_lldp_neighbors(...)
-    def get_fdb(...)
-    def get_routes(...)
-    def get_arp(...)
-    def classify(...)         # switch/router/firewall/server/endpoint/iot/unknown
-```
+Drawn once, grouped per site and SPB area. One layer at a time, and **the
+geometry never moves when you switch layers**, so the picture you learned stays
+the picture you are reading. (0015)
 
-Registered in a plain dict; selected by fingerprint. Parsing is regex-based per
-plugin (no TextFSM dependency — VOSS output is regular enough).
+| Layer | On the node | On the link |
+|---|---|---|
+| **Physical** (default) | name, model | port each end, speed, MLT/SMLT |
+| **Fabric** | nickname, area, BEB/BCB | I-SIDs, vIST pairing, adjacency |
+| **Routing** | VRFs present | VRF carried, next hops |
+| **Inventory** | model, release, serial, uptime | - |
 
-| Plugin | Depth of support |
+The default layer is the sparsest one on purpose. Everything else is a click,
+and nothing is drawn that no layer asked for.
+
+End devices are on no layer. There are thousands of them and they are not what a
+network plan is for. They are what `find` answers. (0007, 0013)
+
+## 5. Output
+
+Produced on the jump host, carried to a Windows notebook by share or download -
+so **every output is one file that is complete on its own**. Nothing is two
+files that need each other, because one of them will arrive without the other.
+(0019)
+
+| File | For |
 |---|---|
-| **extreme_voss** | Flagship. `show lldp neighbor`, `show interfaces gigabitEthernet name`, `show ip route [vrf]`, `show ip arp`, `show mac-address-table`, `show sys-info`, plus VOSS-specific context: `show isis adjacencies` (SPBM fabric links) and `show virtual-ist` — vIST/SMLT pairs are tagged on edges so analysis doesn't flag them as anomalies. |
-| extreme_universal | LLDP, identity, interfaces, routes (EXOS/Universal syntax) |
-| juniper_junos | LLDP, identity, interfaces, routes |
-| fortigate | LLDP, identity, interfaces, routes, ARP |
-| checkpoint_gaia | identity, interfaces, routes, ARP |
-| generic | SNMP standard MIBs (LLDP-MIB, Q-BRIDGE-MIB, IP-FORWARD-MIB, IP-MIB) + ICMP; used when nothing else matches |
+| `plan-<site>-<stamp>.html` | reading it: the four layers, search, click for detail. Self-contained, no CDN, no fetches |
+| `plan-<site>-<stamp>.drawio` | **changing it**: plain XML, free offline editor, stable ids so two plans diff |
+| `plan-<site>-<layer>-<stamp>.svg` | printing it, pasting it into a document, and the case where the notebook will not run local JavaScript. Zero script |
+| `plans/<stamp>/run.json` | the snapshot. Stays on the jump host; `find` and drift read it |
 
-## 5. Data model (dataclasses → JSON)
+The editable artifact is the `.drawio` file. Dragging a node in the HTML is
+transient and saved nowhere - that is what keeps the HTML one file. Which means
+the generated layout has to be good and **identical run to run**: tiered,
+grouped per site and SPB area, ordered by name and nickname. Deterministic
+layout is a requirement, not a nicety.
 
-- **Device**: hostname, mgmt IP, vendor, model, sw version, device type,
-  interfaces, routes, discovery status, depth
-- **Edge**: device A/interface A ↔ device B/interface B, discovery source,
-  confidence, tags (e.g. `vist`, `smlt`, `spbm`)
-- **Finding**: rule id, severity (`critical/warning/info`), affected objects,
-  evidence (the actual data that triggered it), recommendation
-- **Snapshot**: one run = one timestamped directory:
-  `runs/2026-07-06T14-30-00/ {run.json, devices.json, edges.json, findings.json}`
-  with a `schema_version` field for future-proofing.
+`--anonymize` strips host names, addresses and serials, because a plan on a
+notebook is a plan that gets mailed on.
 
-The graph itself is a `networkx.Graph` built from devices+edges at load time.
+No Mermaid (unreadable past ~30 nodes), no GraphML, no DOT, no Visio, no Excel.
 
-## 6. Analysis rules
+## 6. Platforms
 
-Each rule is a small function over the graph + snapshot; all produce
-severity/evidence/recommendation:
+| | |
+|---|---|
+| **Fabric Engine / VOSS** | Full. The flagship. Via fabric-weft. |
+| **BOSS / ERS** | Secondary. Once its parsers are in fabric-weft. |
+| **Juniper Junos** | If captures arrive: identity, interfaces, LLDP, routes per VRF. |
+| anything else | A marked node: what was seen, by whom, vendor from its MAC. |
 
-1. Unreachable / login-failed devices
-2. Asymmetric LLDP (A sees B, B doesn't see A)
-3. Isolated segments (disconnected graph components)
-4. Single points of failure (articulation points & bridge links — skipping
-   known vIST pairs)
-5. Duplicate management IPs / duplicate hostnames
-6. Routing anomalies (no default route where peers have one; same prefix with
-   conflicting next-hops)
-7. Interface issues (admin-up/oper-down on links that carry LLDP neighbors,
-   error counters where available)
-8. Topology changes — diff against a previous run: appeared/vanished devices
-   and links, changed software versions
+EXOS, FortiGate and Check Point are not supported. (0011)
 
-## 7. Visualization & export
+## 7. Drift and findings
 
-1. **Interactive HTML** (`netmapper viz`): one self-contained file. Embedded
-   vanilla JS renders the graph as SVG: force-ish layout precomputed in Python
-   (so the JS stays dumb), pan/zoom/drag, click a node for its detail panel,
-   edges colored by confidence, findings shown as badges. Works from `file://`,
-   offline, no CDN — immune to corporate browser lockdown.
-2. **Terminal** (`netmapper show`): plain-text device table and per-device
-   neighbor tree; findings table from `netmapper analyze`.
-3. **Exports** (`netmapper export`): JSON (native), GraphML (yEd/Gephi, via
-   networkx), DOT (Graphviz), Mermaid (paste into docs/wikis).
+Drift is against netmapper's own previous run (0014): devices and links that
+appeared or vanished, software that changed, a port that moved, a VRF that
+gained or lost a prefix.
 
-## 8. CLI
+Findings are annotations on the plan, not a separate report. The generic ones
+are table stakes - unreachable, login failed, one-way LLDP, isolated segment,
+single point of failure, duplicate address or host name. The ones worth having
+are the fabric ones, because they are what actually breaks a Fabric Connect
+network: vIST down, an SMLT single-homed right now, an MLT with a member down,
+an adjacency up with no I-SID on the link, a nickname collision, a VLAN/I-SID
+binding two nodes disagree about, a VRF whose routes point where its peers' do
+not.
 
-```
-netmapper discover --seeds 10.0.0.1,10.0.0.2 --profile lab [--depth 3] [--workers 10]
-netmapper show     [--run latest] [--device <name>]
-netmapper analyze  [--run latest] [--compare-to <run>]
-netmapper viz      [--run latest] [--open]
-netmapper export   --format graphml|dot|mermaid|json [--out FILE]
-netmapper runs     # list stored runs
-```
+Three of those need per-link I-SID and VLAN detail the snapshot does not carry
+today; `rules.NOT_YET` names them and says what each would need, so the gap is
+on the record rather than merely absent.
 
-Config file (`netmapper.toml`): auth profiles (username, SNMP community/v3
-params, port overrides — no passwords), seed lists, defaults for depth/workers.
-
-## 9. Project layout
+## 8. Layout
 
 ```
 netmapper/
-├── pyproject.toml            # deps: netmiko, pysnmp, networkx
+├── pyproject.toml
 ├── netmapper.toml.example
-├── netmapper/
-│   ├── cli.py                # argparse entry point
-│   ├── config.py             # tomllib config + credential resolution (getpass/env)
-│   ├── models.py             # dataclasses
-│   ├── engine.py             # BFS discovery, thread pool, dedup, depth control
-│   ├── transports.py         # netmiko wrapper (read-only guard), pysnmp helper, ping
-│   ├── fingerprint.py        # plugin selection
-│   ├── plugins/              # base.py, extreme_voss.py, extreme_universal.py,
-│   │                         # juniper.py, fortigate.py, checkpoint.py, generic.py
-│   ├── topology.py           # graph build, layout precompute, snapshot diff
-│   ├── analysis.py           # the 8 rules
-│   ├── store.py              # JSON run storage
-│   ├── viz_html.py           # HTML template + data injection
-│   ├── viz_term.py           # terminal output
-│   └── export.py             # graphml/dot/mermaid
-└── tests/                    # pytest, fixtures = recorded CLI outputs (VOSS-heavy)
+├── src/netmapper/
+│   ├── cli.py                  # plan / find / drift / runs / show
+│   ├── config.py               # netmapper.toml, and credentials that never touch it
+│   ├── dial.py                 # the import boundary: sessions come from fabric-weft (0020)
+│   ├── model.py                # devices, links, evidence, findings
+│   ├── collect.py              # the four stages of section 3
+│   ├── platforms/              # base.py, fabric_engine.py (boss, junos: 0011)
+│   ├── graph.py                # components, articulation points, bridges
+│   ├── site.py                 # grouping by name prefix and SPB area
+│   ├── layout.py               # tiered placement, deterministic, parallel links fanned out
+│   ├── layers.py               # the four projections of section 4
+│   ├── locate.py               # find
+│   ├── drift.py
+│   ├── rules.py
+│   ├── store.py
+│   ├── oui.py                  # offline vendor lookup
+│   ├── anonymize.py
+│   └── render/                 # html.py, drawio.py, svg.py, term.py
+├── tools/make-bundle.py        # the one-file zipapp for a jump host
+├── docs/decisions/
+└── tests/                      # replayed captures, and a plan built by hand for the renderers
 ```
 
-Rough size estimate: ~3,000–3,500 lines of Python plus the ~300-line embedded JS
-template. Small enough to read in an afternoon.
+The layout holds no manual positions: the HTML is one file and saves nothing
+(0019), so the generated geometry is the only geometry there is.
 
-## 10. Implementation order
+## 9. Out of scope
 
-1. Skeleton: models, config, store, CLI wiring
-2. Transports + read-only guard + fingerprinting
-3. **extreme_voss plugin** + generic plugin → end-to-end discovery works
-4. Topology graph + terminal view + JSON/graphml/dot/mermaid export
-5. HTML visualization
-6. Analysis rules + run diffing
-7. Remaining vendor plugins (universal, juniper, fortigate, checkpoint)
-8. Tests against recorded device outputs
-
-## 11. Explicitly out of scope (anti-overengineering)
-
-No web server, no database, no async framework, no plugin entry-points system,
-no scheduler/daemon mode, no config-push of any kind (read-only forever), no
-JavaScript build tooling, no Docker requirement. Any of these can be bolted on
-later without restructuring.
+No web server, no database, no async framework, no daemon, no config push of any
+kind, no JavaScript build step, no Docker, and no call that leaves the host -
+including vendor lookups.

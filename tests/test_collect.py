@@ -1,0 +1,214 @@
+"""Discovery, end to end, over the four-node lab - no switch involved.
+
+This is the test the first implementation did not have (0001, 0010): one seed,
+real captures behind every session, and the plan that comes out is checked for
+the things discovery is actually for - the fabric roster from one login, links
+that agree from both ends, and a device that could not be read still being on
+the plan with a reason.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pytest
+from conftest import Estate
+
+from netmapper.collect import Discovery, Options, _is_network_gear
+from netmapper.model import Link, Plan, Source, Status
+
+FE01, FE02, FE03, FE04 = (
+    "0c52.cf92.0084",
+    "0ce7.427f.0084",
+    "0cbc.fad2.0084",
+    "0c44.5807.0084",
+)
+SEED = "10.99.0.11"
+LAB = {
+    "10.99.0.11": "fe-9.4-gns3-lab6-fe-01",
+    "10.99.0.12": "fe-9.4-gns3-lab6-fe-02",
+    "10.99.0.13": "fe-9.4-gns3-lab6-fe-03",
+    "10.99.0.14": "fe-9.4-gns3-lab6-fe-04",
+}
+
+BuildEstate = Callable[..., Estate]
+
+
+@pytest.fixture
+def lab(estate: BuildEstate) -> Estate:
+    return estate(dict(LAB))
+
+
+def discover(dialler: Estate, **options: object) -> Plan:
+    return Discovery(dialler, options=Options(**options)).run(SEED)  # type: ignore[arg-type]
+
+
+def between(plan: Plan, a: str, b: str) -> list[Link]:
+    return [link for link in plan.links if link.ends() == frozenset((a, b))]
+
+
+# ------------------------------------------------------------------ the roster
+
+
+def test_one_login_names_every_fabric_member(estate: BuildEstate) -> None:
+    """Decision 0006: the seed's own IS-IS database is the inventory.
+
+    Only the seed answers here. The other three are still on the plan, named,
+    nicknamed and marked unreachable - which is the difference between a plan
+    with holes in it and no plan.
+    """
+    only_the_seed = estate(dict(LAB), down=set(list(LAB)[1:]))
+    plan = discover(only_the_seed)
+
+    assert only_the_seed.dialled == [SEED]
+    assert set(plan.devices) == {FE01, FE02, FE03, FE04}
+    assert plan.devices[FE01].status is Status.READ
+    assert [plan.devices[i].status for i in (FE02, FE03, FE04)] == [Status.UNREACHABLE] * 3
+    assert plan.devices[FE02].name == "fe-02"
+    assert plan.devices[FE02].nickname == "0.00.12"
+    assert any(e.source is Source.ISIS for e in plan.devices[FE02].evidence)
+
+
+def test_a_member_is_keyed_by_system_id_not_by_how_it_was_dialled(lab: Estate) -> None:
+    plan = discover(lab)
+    assert SEED not in plan.devices
+    assert plan.devices[FE01].mgmt_address == SEED
+    assert plan.devices[FE01].id == plan.devices[FE01].system_id
+
+
+def test_the_whole_lab_is_read_once_each(lab: Estate) -> None:
+    plan = discover(lab)
+    assert sorted(lab.dialled) == sorted(LAB)
+    assert len(plan.read_devices()) == 4
+    assert plan.run.counts["devices"] == 4
+    assert plan.run.counts["read"] == 4
+
+
+def test_only_the_first_session_reads_the_fabric_wide_tables(lab: Estate) -> None:
+    """Two commands buy the whole roster; running them per node buys nothing."""
+    discover(lab)
+    deep = [host for host in LAB if "show isis lsdb" in lab.commands_to(host)]
+    assert deep == [SEED]
+
+
+# ------------------------------------------------------------------- the links
+
+
+def test_a_link_both_ends_report_is_one_link(lab: Estate) -> None:
+    plan = discover(lab)
+    links = between(plan, FE01, FE02)
+    core = next(link for link in links if link.a_port == "1/1" or link.b_port == "1/1")
+    assert core.a_port == "1/1"
+    assert core.b_port == "1/1"
+    assert set(core.sources) >= {Source.ISIS, Source.LLDP}
+    assert core.best_source is Source.ISIS
+    assert sorted(core.reported_by) == sorted({FE01, FE02})
+    assert not core.one_sided
+    assert core.adjacency_state == "UP"
+    assert core.speed_mbps == 1000
+    assert "spbm" in core.tags
+
+
+def test_every_bundle_member_is_its_own_link(lab: Estate) -> None:
+    """MLT 10 is two cables. Drawing it as one would hide losing one of them."""
+    plan = discover(lab)
+    bundled = {
+        (link.a_port, link.b_port): link
+        for link in between(plan, FE01, FE02)
+        if link.bundle_id == 10
+    }
+    assert sorted(bundled) == [("1/6", "1/6"), ("1/7", "1/7")]
+    assert all(Source.MLT in link.sources for link in bundled.values())
+    assert all("mlt" in link.tags for link in bundled.values())
+
+
+def test_a_split_bundle_is_tagged_smlt(lab: Estate) -> None:
+    plan = discover(lab)
+    smlt = [link for link in plan.links if link.bundle_id == 20]
+    assert smlt
+    assert all("smlt" in link.tags for link in smlt)
+
+
+def test_the_lab_has_the_links_the_cabling_has(lab: Estate) -> None:
+    plan = discover(lab)
+    assert {(link.a, link.a_port, link.b, link.b_port) for link in plan.links} == {
+        (FE04, "1/1", FE01, "1/3"),  # a is always the lower id, so one cable is one row
+        (FE04, "1/2", FE02, "1/3"),
+        (FE01, "1/1", FE02, "1/1"),
+        (FE01, "1/2", FE03, "1/1"),
+        (FE01, "1/5", FE02, "1/5"),
+        (FE01, "1/6", FE02, "1/6"),
+        (FE01, "1/7", FE02, "1/7"),
+        (FE03, "1/2", FE02, "1/2"),
+    }
+
+
+def test_links_are_in_the_same_order_every_run(lab: Estate, estate: BuildEstate) -> None:
+    """0019: the layout has to be identical run to run, so the input has to be."""
+    first = discover(lab)
+    second = discover(estate(dict(LAB)))
+    assert [(link.a, link.a_port, link.b, link.b_port) for link in first.links] == [
+        (link.a, link.a_port, link.b, link.b_port) for link in second.links
+    ]
+
+
+def test_a_hint_that_points_nowhere_is_not_a_link(lab: Estate) -> None:
+    """0005: a next hop is a link only when it resolves to a device we read."""
+    plan = discover(lab)
+    for link in plan.links:
+        assert link.a in plan.devices
+        assert link.b in plan.devices
+        assert link.sources
+
+
+# -------------------------------------------------------- what cannot be read
+
+
+def test_a_refused_login_is_not_a_box_that_is_down(estate: BuildEstate) -> None:
+    refusing = estate(dict(LAB), refuses={"10.99.0.13"})
+    plan = discover(refusing)
+    assert plan.devices[FE03].status is Status.REFUSED
+    assert any("authentication failed" in problem for problem in plan.devices[FE03].problems)
+    assert any(e.source is Source.PING for e in plan.devices[FE03].evidence)
+
+
+def test_a_device_that_will_not_say_what_it_is_is_still_a_node(estate: BuildEstate) -> None:
+    """Five commands were ever captured of this box, and `show sys-info` is not
+    one of them - which is exactly what an unknown platform looks like.
+    """
+    half_known = estate({SEED: "prod-vsp7254-voss8.10"})
+    plan = discover(half_known)
+    device = next(iter(plan.devices.values()))
+    assert device.status is Status.FAILED
+    assert any("show sys-info" in problem for problem in device.problems)
+
+
+def test_discovery_stops_at_the_session_limit(estate: BuildEstate) -> None:
+    """The budget is sessions. The roster still names everyone it named."""
+    limited = estate(dict(LAB))
+    plan = Discovery(limited, options=Options(max_sessions=1)).run(SEED)
+    assert limited.dialled == [SEED]
+    assert len(plan.devices) == 4
+    assert len(plan.read_devices()) == 1
+    assert plan.devices[FE02].status is Status.SEEN
+
+
+def test_without_expansion_only_the_fabric_is_dialled(lab: Estate) -> None:
+    """A fabric member is ours by definition; everything else is a choice."""
+    plan = discover(lab, expand=False)
+    assert sorted(lab.dialled) == sorted(LAB)  # all four are fabric members
+    assert len(plan.read_devices()) == 4
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "gear"),
+    [
+        ("Br / Br", True),
+        ("Br / Rt", True),
+        ("Station Only", False),
+        ("Telephone", False),
+        ("", False),
+    ],
+)
+def test_only_bridges_and_routers_are_worth_a_login(capabilities: str, gear: bool) -> None:
+    assert _is_network_gear(capabilities) is gear

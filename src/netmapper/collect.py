@@ -1,0 +1,609 @@
+"""Discovery: one seed in, one `Plan` out - the four stages of DESIGN section 3.
+
+The shape of this module follows decision 0006. A Fabric Connect network is not
+crawled hop by hop: the seed's own IS-IS database names **every** member of the
+fabric in the first session, so by the time anything is dialled netmapper
+already knows what it is looking for. What is left is a breadth-first expansion
+over LLDP for everything attached to the fabric that is not in it.
+
+Two rules keep it honest.
+
+*Nothing is dialled that is not plainly network gear.* A fabric member is ours
+by definition (same credentials, 0006). Everything else is dialled only if it
+told LLDP it is a bridge or a router - so a phone or a printer that speaks LLDP
+is a node on the plan and never a login attempt.
+
+*Claims are resolved once, at the end.* A platform reports what a device said
+without resolving anything (`platforms.base`); this module holds every claim
+until every device has been read, then turns the ones that point at a device it
+knows into links. A hint that points nowhere stays off the plan (0005).
+
+What this module does **not** do: open sessions. `Dialler` is the whole of its
+transport contract, and the implementation of it comes from the session layer
+(0020), which is also what makes a run replayable from captures in the tests.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Protocol
+
+from . import oui
+from .model import (
+    Device,
+    Evidence,
+    Finding,
+    Link,
+    Plan,
+    RunInfo,
+    Source,
+    Status,
+    normalize_mac,
+    short_name,
+)
+from .platforms import PLATFORMS
+from .platforms.base import Claim, Collected, FabricMember, Platform, Runner
+from .site import SiteRules
+
+PROBE = "show sys-info"
+
+# LLDP capabilities worth a login attempt: a bridge or a router. The strings are
+# what VOSS prints - `Br / Rt`, `Br / Br` - lower-cased and split on non-letters.
+NETWORK_CAPABILITIES = frozenset({"br", "bridge", "rt", "rtr", "router"})
+
+
+class DialFailed(Exception):
+    """No session. `refused` is a bad login; anything else is a box that is down.
+
+    The distinction is the whole reason netmapper pings before it dials (0002):
+    "unreachable" and "my credentials were rejected" are different problems and
+    the plan says which one it was (`Status`).
+    """
+
+    def __init__(self, host: str, reason: str, *, refused: bool = False) -> None:
+        super().__init__(f"{host}: {reason}")
+        self.host = host
+        self.reason = reason
+        self.refused = refused
+
+
+class Dialler(Protocol):
+    """How netmapper gets a read-only session. Implemented by the session layer.
+
+    `reachable` is ICMP and nothing more: it is what separates a device that is
+    off from one that answered and refused us.
+    """
+
+    def reachable(self, host: str) -> bool: ...
+
+    def open(self, host: str, *, device_type: str = "") -> Runner: ...
+
+
+@dataclass
+class Options:
+    """The knobs discovery has. `config` builds this; the defaults are the estate.
+
+    The two defaults worth knowing: four sessions at a time, not the ten to
+    twenty a tool like this reaches for, and no unattended runs - netmapper runs
+    as a person, under their own credentials, and 150 logins from one host in
+    forty seconds is what reconnaissance looks like to a SOC (0021). A sweep
+    that takes four minutes costs nothing worth having.
+    """
+
+    workers: int = 4  # sessions at once; a bounded pool, never one per device
+    pace: float = 0.0  # seconds each session waits before it opens (0021)
+    # A guard against a runaway crawl, not a target: 150+ nodes is the plan
+    # (0012). It counts sessions, not nodes - a roster of a thousand members
+    # costs nothing, and logging in to a thousand boxes is a different matter.
+    max_sessions: int = 500
+    expand: bool = True  # follow LLDP beyond the fabric
+    oui_file: str | None = None  # a local IEEE file, if one is configured (0005)
+
+    # Scope. Empty means everything; a device outside it is on the plan from
+    # what its neighbours said and is never dialled. Hitting a limit is a
+    # finding, never a silent stop (0012).
+    max_hops: int | None = None  # hops from the seed
+    areas: tuple[str, ...] = ()  # SPB areas to read
+    sites: tuple[str, ...] = ()  # site labels to read, as `site` resolves them
+    site_rules: SiteRules = field(default_factory=SiteRules)
+
+
+@dataclass
+class _Memo:
+    """A session that answers a repeated command from memory.
+
+    Discovery runs `show sys-info` to pick the platform, and the platform runs it
+    again as the first of its own steps. Caching makes that one round trip
+    instead of two without either side knowing about the other.
+    """
+
+    runner: Runner
+    name: str = ""
+    answers: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.name = self.runner.name
+
+    def run(self, command: str) -> str:
+        if command not in self.answers:
+            self.answers[command] = self.runner.run(command)
+        return self.answers[command]
+
+    def close(self) -> None:
+        self.runner.close()
+
+
+@dataclass
+class Index:
+    """Every handle a claim might name, pointing at the device it belongs to.
+
+    Resolution is by descending certainty: a system id is the fabric's own
+    identifier, a MAC is a box, an address can be moved between boxes, and a
+    host name is a string somebody typed. A name that two devices answer to
+    resolves to neither - guessing there is how a plan grows a link that does
+    not exist.
+    """
+
+    devices: list[Device] = field(default_factory=list)
+    _by_system_id: dict[str, Device] = field(default_factory=dict)
+    _by_mac: dict[str, Device] = field(default_factory=dict)
+    _by_address: dict[str, Device] = field(default_factory=dict)
+    _by_name: dict[str, Device] = field(default_factory=dict)
+    _ambiguous_names: set[str] = field(default_factory=set)
+
+    def add(self, device: Device) -> Device:
+        """Register a device and every handle it currently has. Idempotent, and
+        called again after a device is read, when it knows more about itself.
+        """
+        if device not in self.devices:
+            self.devices.append(device)
+        if device.system_id:
+            self._by_system_id.setdefault(device.system_id, device)
+        if device.base_mac:
+            self._by_mac.setdefault(device.base_mac, device)
+        for address in device.addresses:
+            if address:
+                self._by_address.setdefault(address, device)
+        name = short_name(device.name)
+        if name:
+            known = self._by_name.setdefault(name, device)
+            if known is not device:
+                self._ambiguous_names.add(name)
+        return device
+
+    def by_system_id(self, system_id: str) -> Device | None:
+        return self._by_system_id.get(system_id) if system_id else None
+
+    def by_name(self, name: str) -> Device | None:
+        key = short_name(name)
+        if not key or key in self._ambiguous_names:
+            return None
+        return self._by_name.get(key)
+
+    def by_id(self, device_id: str) -> Device | None:
+        return next((device for device in self.devices if device.id == device_id), None)
+
+    def resolve(self, claim: Claim) -> Device | None:
+        """The device a claim names, by the strongest handle it gave."""
+        mac = normalize_mac(claim.remote_mac)
+        return (
+            self.by_system_id(claim.remote_system_id)
+            or (self._by_mac.get(mac) if mac else None)
+            or (self._by_address.get(claim.remote_address) if claim.remote_address else None)
+            or self.by_name(claim.remote_name)
+        )
+
+
+@dataclass
+class _Reported:
+    """One claim and the device that made it.
+
+    The device, not its id: a device is re-keyed when it turns out to have a
+    system id, and a claim must not be left pointing at the name it had before.
+    """
+
+    by: Device
+    claim: Claim
+
+
+class Discovery:
+    """One run. Hold one, call `run` once; the state here is that run's state."""
+
+    def __init__(
+        self,
+        dialler: Dialler,
+        *,
+        platforms: Sequence[Platform] = PLATFORMS,
+        options: Options | None = None,
+    ) -> None:
+        self.dialler = dialler
+        self.platforms = tuple(platforms)
+        self.options = options or Options()
+        self.index = Index()
+        self.reports: list[_Reported] = []
+        self.roster: dict[str, FabricMember] = {}
+        self.sessions = 0
+        self._dialable: set[int] = set()  # id() of devices LLDP called network gear
+        self._hops: dict[int, int] = {}  # id() of device -> hops from the seed
+        self._out_of_scope: dict[str, list[str]] = {}  # why -> device labels
+
+    # ------------------------------------------------------------------- the run
+
+    def run(self, seed: str, run: RunInfo | None = None) -> Plan:
+        info = run or RunInfo(
+            run_id=datetime.now(UTC).astimezone().strftime("%Y-%m-%dT%H-%M-%S"),
+            started=_now(),
+            seed=seed,
+        )
+        info.seed = info.seed or seed
+
+        first = self.index.add(Device(id=seed, mgmt_address=seed))
+        self._hops[id(first)] = 0
+        wave = self._within_budget([first])
+        while wave:
+            self.sessions += len(wave)
+            for device, collected in self._read_wave(wave):
+                self._absorb(device, collected)
+            wave = self._within_budget(self._next_wave())
+
+        devices = {device.id: device for device in self.index.devices}
+        links = self._links()
+        info.finished = _now()
+        info.counts = _counts(self.index.devices, links)
+        return Plan(run=info, devices=devices, links=links, findings=self._scope_findings())
+
+    def _read_wave(self, wave: Sequence[Device]) -> list[tuple[Device, Collected | None]]:
+        """Read a whole wave at once, bounded. Sessions are the slow part of a run.
+
+        The pool only reads; everything that changes the run's state happens back
+        here in order, so a run is reproducible whatever order the sessions
+        finished in (0019 wants an identical layout run to run).
+        """
+        if len(wave) == 1:
+            return [(wave[0], self._read(wave[0]))]
+        workers = max(1, min(self.options.workers, len(wave)))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="netmapper") as pool:
+            return list(zip(wave, pool.map(self._read, wave), strict=True))
+
+    def _read(self, device: Device) -> Collected | None:
+        """One session, start to finish. Never raises: a device that cannot be
+        read is a node with a reason on it (0005), not the end of the run.
+        """
+        runner = self._dial(device)
+        if runner is None:
+            return None
+        deep = not self.roster  # the fabric-wide tables, until one session gives them
+        try:
+            platform = self._identify(runner, device)
+            if platform is None:
+                device.status = Status.FAILED
+                return None
+            return platform.collect(runner, device, deep=deep)
+        except Exception as exc:  # one device must never end the run
+            device.status = Status.FAILED
+            device.problems.append(f"collection failed: {exc}")
+            return None
+        finally:
+            runner.close()
+
+    def _dial(self, device: Device) -> Runner | None:
+        """Ping, then log in. Which of the two failed is what the plan shows."""
+        host = _host_of(device)
+        if not host:
+            device.problems.append("no address or name to dial")
+            return None
+        if not self.dialler.reachable(host):
+            device.status = Status.UNREACHABLE
+            return None
+        # It answered ICMP, so whatever happens next, that much is known.
+        device.evidence.append(Evidence(source=Source.PING, detail=f"answers at {host}"))
+        if self.options.pace:
+            # Deliberate slowness. With `workers` workers this opens at most
+            # `workers / pace` sessions a second (0021).
+            time.sleep(self.options.pace)
+        try:
+            return _Memo(self.dialler.open(host))
+        except DialFailed as exc:
+            device.status = Status.REFUSED if exc.refused else Status.UNREACHABLE
+            device.problems.append(str(exc))
+        except Exception as exc:  # the transport may raise anything at all
+            device.status = Status.FAILED
+            device.problems.append(f"{host}: {exc}")
+        return None
+
+    def _identify(self, runner: Runner, device: Device) -> Platform | None:
+        """Which platform this is, from what it says about itself."""
+        try:
+            banner = runner.run(PROBE)
+        except Exception as exc:  # an unknown box may not have the command
+            device.problems.append(f"{PROBE}: {exc}")
+            return None
+        for platform in self.platforms:
+            if platform.identifies(banner):
+                return platform
+        device.problems.append(f"platform not recognised from {PROBE}")
+        return None
+
+    # --------------------------------------------------------------- what it gave
+
+    def _absorb(self, device: Device, collected: Collected | None) -> None:
+        """Fold one session's result into the run, in the order sessions finished.
+
+        Re-keying happens here: a device dialled by address turns out to have a
+        system id, which is what it will still be called next year when its
+        management address has changed (`model.Device`).
+        """
+        if device.system_id and device.id != device.system_id:
+            device.id = device.system_id
+        self.index.add(device)
+        if collected is None:
+            return
+
+        for member in collected.fabric_members:
+            self.roster.setdefault(member.system_id, member)
+            self._fabric_node(member, reported_by=device)
+
+        for claim in collected.claims:
+            self.reports.append(_Reported(by=device, claim=claim))
+            self._seen_node(claim, reported_by=device)
+
+    def _fabric_node(self, member: FabricMember, *, reported_by: Device) -> None:
+        """A fabric member netmapper has not read yet: a node, from the database.
+
+        It is named, nicknamed and placed in its area before anything is dialled -
+        which is the point of reading the LSDB at all (0006).
+        """
+        known = self.index.by_system_id(member.system_id)
+        if known is None:
+            known = self.index.add(
+                Device(
+                    id=member.system_id,
+                    name=member.host_name,
+                    system_id=member.system_id,
+                    nickname=member.nickname,
+                    area=member.area,
+                )
+            )
+        self._hops.setdefault(id(known), self._hops.get(id(reported_by), 0) + 1)
+        if known.status is Status.SEEN:
+            known.name = known.name or member.host_name
+            known.nickname = known.nickname or member.nickname
+            known.area = known.area or member.area
+            known.evidence.append(
+                Evidence(
+                    source=Source.ISIS,
+                    reported_by=reported_by.id,
+                    detail=f"in the IS-IS database as {member.host_name or member.system_id}",
+                )
+            )
+
+    def _seen_node(self, claim: Claim, *, reported_by: Device) -> None:
+        """A device a neighbour described. Carries what was said and who said it.
+
+        Only LLDP makes a node here. A next hop or a MAC behind a bundle names
+        something that may well be a device netmapper reads later on its own, and
+        inventing a node for it would double it (0005 wants the evidence, not a
+        guess).
+        """
+        if claim.source is not Source.LLDP:
+            return
+        known = self.index.resolve(claim)
+        if known is None:
+            known = self.index.add(
+                Device(
+                    id=_claim_id(claim),
+                    name=claim.remote_name,
+                    mgmt_address=claim.remote_address,
+                    base_mac=normalize_mac(claim.remote_mac),
+                    description=claim.remote_description,
+                    vendor=oui.lookup(claim.remote_mac, self.options.oui_file).vendor,
+                )
+            )
+        self._hops.setdefault(id(known), self._hops.get(id(reported_by), 0) + 1)
+        if _is_network_gear(claim.remote_capabilities):
+            self._dialable.add(id(known))
+        if known.status is Status.SEEN:
+            known.name = known.name or claim.remote_name
+            known.mgmt_address = known.mgmt_address or claim.remote_address
+            known.base_mac = known.base_mac or normalize_mac(claim.remote_mac)
+            known.description = known.description or claim.remote_description
+            known.evidence.append(
+                Evidence(
+                    source=Source.LLDP,
+                    reported_by=reported_by.id,
+                    on_port=claim.local_port,
+                    detail=claim.remote_description or claim.remote_capabilities,
+                )
+            )
+            self.index.add(known)  # it may have gained an address or a MAC
+
+    def _next_wave(self) -> list[Device]:
+        """Who to dial next: fabric members, and LLDP neighbours that are gear.
+
+        Everything else is stage 4 - recorded, never expanded into (0006).
+        """
+        return [
+            device
+            for device in self.index.devices
+            if device.status is Status.SEEN and self._worth_dialling(device) and _host_of(device)
+        ]
+
+    def _within_budget(self, wave: list[Device]) -> list[Device]:
+        """Trim a wave to the session budget, leaving the rest of it `SEEN`."""
+        room = max(0, self.options.max_sessions - self.sessions)
+        for device in wave[room:]:
+            self._note_scope("the session limit was reached", device)
+        return wave[:room]
+
+    def _worth_dialling(self, device: Device) -> bool:
+        """Is this device ours to read, and is it inside the scope we were given?
+
+        A fabric member is ours by definition (0006). Anything else needs LLDP to
+        have called it a bridge or a router, and expansion to be on.
+        """
+        if not (device.system_id in self.roster or (self.options.expand and self._gear(device))):
+            return False
+        return self._in_scope(device)
+
+    def _gear(self, device: Device) -> bool:
+        return id(device) in self._dialable
+
+    def _in_scope(self, device: Device) -> bool:
+        options = self.options
+        hops = self._hops.get(id(device))
+        if options.max_hops is not None and (hops is None or hops > options.max_hops):
+            return self._note_scope(f"it is more than {options.max_hops} hop(s) out", device)
+        if options.areas and device.area and device.area not in options.areas:
+            return self._note_scope(f"it is in area {device.area}", device)
+        if options.sites:
+            site = options.site_rules.resolve(device)
+            if site not in options.sites:
+                return self._note_scope(f"it is at site {site}", device)
+        return True
+
+    def _note_scope(self, why: str, device: Device) -> bool:
+        """Remember a device the scope kept us out of. Always returns False."""
+        labels = self._out_of_scope.setdefault(why, [])
+        if device.label not in labels:
+            labels.append(device.label)
+        return False
+
+    def _scope_findings(self) -> list[Finding]:
+        """Scope is a flag, not a cap: what it left out is on the plan (0012)."""
+        return [
+            Finding(
+                rule="out-of-scope",
+                severity="info",
+                title=f"{len(labels)} device(s) were not read because {why}",
+                devices=(),
+                evidence=", ".join(sorted(labels)[:12]),
+                advice="They are on the plan from what their neighbours said about them.",
+            )
+            for why, labels in sorted(self._out_of_scope.items())
+        ]
+
+    # ------------------------------------------------------------------ the links
+
+    def _links(self) -> list[Link]:
+        """Every claim that points at a device netmapper knows, as links.
+
+        Order matters once: a claim that names the far end's port pins the
+        geometry, so those are placed first and a claim that only names the far
+        end (an IS-IS adjacency, a vIST) then joins the link that is already
+        there instead of starting a parallel one.
+        """
+        links: list[Link] = []
+        ordered = sorted(self.reports, key=lambda r: (not r.claim.remote_port, _order(r)))
+        for report in ordered:
+            target = self.index.resolve(report.claim)
+            if target is None or target is report.by:
+                continue
+            _absorb_link(links, report.by, target, report.claim)
+        for link in links:
+            link.sources = tuple(sorted(set(link.sources), key=lambda s: -s.confidence))
+            link.reported_by = tuple(sorted(set(link.reported_by)))
+            link.tags = tuple(sorted(set(link.tags)))
+            link.vrfs = tuple(sorted(set(link.vrfs)))
+        links.sort(key=lambda link: (link.a, link.a_port, link.b, link.b_port))
+        self._pair_vists(links)
+        return links
+
+    def _pair_vists(self, links: Sequence[Link]) -> None:
+        """A vIST link makes both ends each other's partner (the fabric layer)."""
+        for link in links:
+            if "vist" not in link.tags:
+                continue
+            for device_id, peer_id in ((link.a, link.b), (link.b, link.a)):
+                device = self.index.by_id(device_id)
+                if device is not None and not device.vist_peer:
+                    device.vist_peer = peer_id
+
+
+# ----------------------------------------------------------------------- helpers
+
+
+def _absorb_link(links: list[Link], source: Device, target: Device, claim: Claim) -> None:
+    """Put one claim onto the link it belongs to, creating it if there is none."""
+    a, b = sorted((source.id, target.id))
+    reversed_ends = a != source.id
+    a_port = claim.remote_port if reversed_ends else claim.local_port
+    b_port = claim.local_port if reversed_ends else claim.remote_port
+
+    link = next(
+        (
+            candidate
+            for candidate in links
+            if candidate.ends() == frozenset((a, b))
+            and _fits(candidate.a_port, a_port)
+            and _fits(candidate.b_port, b_port)
+        ),
+        None,
+    )
+    if link is None:
+        link = Link(a=a, b=b)
+        links.append(link)
+
+    link.a_port = link.a_port or a_port
+    link.b_port = link.b_port or b_port
+    link.sources = (*link.sources, claim.source)
+    link.reported_by = (*link.reported_by, source.id)
+    link.tags = (*link.tags, *claim.tags)
+    link.speed_mbps = link.speed_mbps or claim.speed_mbps
+    link.adjacency_state = link.adjacency_state or claim.adjacency_state
+    link.bundle_id = link.bundle_id if link.bundle_id is not None else claim.bundle_id
+    if claim.vrf:
+        link.vrfs = (*link.vrfs, claim.vrf)
+
+
+def _fits(known: str, claimed: str) -> bool:
+    """Two ports describe the same end when either is unknown or they agree."""
+    return not known or not claimed or known == claimed
+
+
+def _order(report: _Reported) -> tuple[float, str, str]:
+    """Stable, and strongest source first, so a run is identical run to run."""
+    return (-report.claim.source.confidence, report.by.id, report.claim.local_port)
+
+
+def _claim_id(claim: Claim) -> str:
+    """A stable id for a device nobody has logged in to.
+
+    The MAC before the address: an unreadable box keeps its chassis MAC and may
+    well get a new address from DHCP between two runs, and drift compares ids.
+    """
+    return (
+        claim.remote_system_id
+        or normalize_mac(claim.remote_mac)
+        or claim.remote_address
+        or short_name(claim.remote_name)
+    )
+
+
+def _is_network_gear(capabilities: str) -> bool:
+    words = {word for word in capabilities.lower().replace("/", " ").split() if word}
+    return bool(words & NETWORK_CAPABILITIES)
+
+
+def _host_of(device: Device) -> str:
+    """What to dial. The management address, else any address, else the name.
+
+    The name last and bare: a short host name is what resolves on this estate's
+    jump host, and netmapper adds no domain of its own.
+    """
+    return next((address for address in device.addresses if address), "") or short_name(device.name)
+
+
+def _counts(devices: Iterable[Device], links: Sequence[Link]) -> dict[str, int]:
+    counts = {"devices": 0, "links": len(links)}
+    for device in devices:
+        counts["devices"] += 1
+        counts[str(device.status)] = counts.get(str(device.status), 0) + 1
+    return counts
+
+
+def _now() -> str:
+    return datetime.now(UTC).astimezone().isoformat(timespec="seconds")

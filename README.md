@@ -1,57 +1,135 @@
-# NetMapper
+# netmapper
 
-Read-only network topology discovery, visualization and troubleshooting,
-built **Extreme VOSS/VSP first** (SPBM fabric, vIST/SMLT aware), with support
-for Extreme Switch Engine (EXOS), Juniper, FortiGate, Check Point and a
-generic SNMP fallback for everything else.
+A network plan of an Extreme Fabric Engine network, **drawn from the network
+itself** - this morning, not two years ago by hand.
 
-You give it seed devices; it logs in read-only and walks the network using
-authoritative relationships - **LLDP → FDB → routes → ARP → ICMP** - and
-produces a topology graph, an analysis report and an interactive map.
+You give it one switch. It logs in read-only, learns the whole fabric from that
+one session, expands outward over LLDP, and writes a plan you can read, edit,
+print and mail.
 
-Design rationale and architecture: see [DESIGN.md](DESIGN.md).
+It takes nothing but a seed and your credentials. No DCIM, no IPAM, no
+inventory export: a plan you cannot produce without someone else's export is a
+plan you cannot produce on the day you need one.
 
-## Install
+**Read-only. Only `show` commands, forever.** The guard is in the session
+layer, not here - netmapper has no code that could send anything else.
 
-Python 3.11+.
+---
 
-```
-pip install .
-```
+## Getting it
 
-Three dependencies: `netmiko` (SSH), `pysnmp` (SNMP v2c/v3), `networkx` (graph).
-
-## Quick start
+From a checkout, with [fabric-weft](../fabric-engine-parser) beside it:
 
 ```
-cp netmapper.toml.example netmapper.toml     # edit profiles + seeds
-export NETMAPPER_LAB_PASSWORD=...            # or let getpass prompt you
-
-netmapper discover --seeds 10.0.0.1,10.0.0.2 --profile lab --depth 3
-netmapper analyze                            # findings with severity/evidence/fix
-netmapper viz --open                         # interactive HTML map (offline, no CDN)
-netmapper show --tree                        # terminal neighbor tree
-netmapper show --device core-vsp-1           # one device in detail
-netmapper export -f graphml -o topo.graphml  # also: dot, mermaid, json
-netmapper runs                               # list stored snapshots
+pip install -e ../fabric-engine-parser
+pip install -e .
 ```
 
-Every discovery run is a timestamped JSON snapshot under `runs/`;
-`netmapper analyze` automatically diffs against the previous run and reports
-topology changes.
+Onto a jump host that cannot install anything - one file, copied over:
 
-## Safety
+```
+python3 tools/make-bundle.py          # -> dist/netmapper-<version>.pyz
+python3 netmapper.pyz plan gx-11-s72-p1
+```
 
-The tool is strictly read-only: every CLI command a plugin sends passes a
-central allowlist (`show`, `display`, `get`, ...) and anything else is
-refused before it reaches the wire. SNMP is only ever GET/WALK.
+The bundle carries netmapper and fabric-weft. It does not carry netmiko and
+paramiko, which are compiled and have to match the host's Python; the jump host
+supplies those. Everything that needs no network - `show`, `drift`, reading a
+stored run - works from the bundle alone.
 
-## Notes
+## Using it
 
-- CLI parsers are regex-based against common firmware output; minor column
-  differences between releases are tolerated, but if a parser misses data on
-  your firmware, the fixtures in `tests/fixtures/` show the expected shapes -
-  adjust there first.
-- Devices that answer ping but offer no SSH/SNMP become `ping_only` nodes;
-  neighbors referenced but never reached become `stub` nodes, and both are
-  called out by the analysis rules.
+```
+netmapper plan gx-11-s72-p1            # read the network, write a plan
+netmapper find 00:1b:4f:12:34:56       # which switch and port is this on
+netmapper drift                        # what changed since the last plan
+netmapper runs                         # the stored runs
+netmapper show gx-11-s72-p1            # one device, and why it is on the plan
+```
+
+`plan` writes four things into `plans/<run>/`:
+
+| File | For |
+|---|---|
+| `plan-all-<stamp>.html` | reading it: four layers, search, click a node for detail. One file, no CDN, no fetches |
+| `plan-all-<stamp>.drawio` | **changing it**: plain XML, free offline editor, stable ids so two plans diff |
+| `plan-all-<layer>-<stamp>.svg` (`--svg`) | printing and pasting into a document. Zero script |
+| `run.json` | the snapshot. Stays here; `find` and `drift` read it |
+
+Useful flags:
+
+| | |
+|---|---|
+| `--per-site` | also write one set of files per site |
+| `--svg` | also write one SVG per layer |
+| `--anonymize` | pseudonyms instead of names, addresses and serials - for a plan that will be mailed on |
+| `--depth N` | read no further than N hops from the seed |
+| `--area`, `--site` | read only this SPB area or site |
+| `--no-expand` | the fabric only, follow no LLDP |
+| `--workers`, `--pace` | how hard to go at it. Four at a time by default, on purpose |
+
+`plan` exits 1 when something critical is on the plan, 2 when it could not
+start. That is what to key a scheduled check off - though netmapper itself runs
+as a person, never as a service account (decision 0021).
+
+## Credentials
+
+Your own, every run. From `NETMAPPER_USER` / `NETMAPPER_PASSWORD`, or asked for
+at the prompt. Never from a file: netmapper refuses to start if it finds
+anything password-shaped in `netmapper.toml`.
+
+## Configuring it
+
+Everything has a working default; `netmapper.toml` is optional. Copy
+[netmapper.toml.example](netmapper.toml.example) next to where you run it, or
+to `~/.config/netmapper/netmapper.toml`. The thing most worth setting is site
+names, which decide how the plan is grouped.
+
+## The plan
+
+One topology, four layers, and **the geometry never moves when you switch
+layers** - so the picture you learned stays the picture you are reading.
+
+| Layer | On the node | On the link |
+|---|---|---|
+| Physical (default) | name, model | port each end, speed, MLT/SMLT |
+| Fabric | nickname, area, BEB/BCB | I-SIDs, vIST pairing, adjacency |
+| Routing | VRFs present | VRFs carried |
+| Inventory | model, release, serial, uptime | - |
+
+Every link carries the source that produced it, so the plan never draws a hint
+as a fact. A device nobody could log into is still on the plan, marked, with
+the reason beside it - a plan with holes in it beats no plan.
+
+End devices are on no layer. There are thousands of them, and they are what
+`find` answers.
+
+## Platforms
+
+| | |
+|---|---|
+| Fabric Engine / VOSS | full - the flagship |
+| anything else | a marked node: what was seen, by whom, and the vendor from its MAC (offline) |
+
+BOSS/ERS and Junos are designed for and not written: they wait on parsers in
+fabric-weft and on real captures to write them against. Nothing here maps
+command output that nobody has seen (decision 0010).
+
+## Developing it
+
+```
+pytest            # the suite replays real captures from the fabric-weft checkout
+ruff check src tests tools
+mypy
+```
+
+The tests need [fabric-weft](../fabric-engine-parser) as a sibling checkout for
+its captures; without it the ones that need a switch's output skip.
+
+Every choice in here has a numbered record in
+[docs/decisions/](docs/decisions/), and [DESIGN.md](DESIGN.md) is the shape of
+the whole thing in one page. Read those two before changing anything
+structural: most of what looks arbitrary is load-bearing.
+
+[QUESTIONS.md](QUESTIONS.md) is what is waiting on a decision that is not the
+code's to make.

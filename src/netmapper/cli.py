@@ -1,0 +1,380 @@
+"""`netmapper plan | find | drift | runs | show`.
+
+Four verbs and a detail view. `plan` is the product (0013); `find` and `drift`
+are what make it worth running between audits; `runs` and `show` are how you get
+at what a previous run saw.
+
+Everything a command needs that is not on the network comes from `config`, and
+the one thing that is - a session - comes from `dial`, which is an import and a
+contract rather than any SSH code of netmapper's own (0020). `main` takes a
+dialler, so every path through this module is testable against replayed captures
+without a switch anywhere (0010).
+
+Two rules about writing files, both from 0019. Every artifact is one file that
+is complete on its own, named `plan-<site>-<stamp>.<kind>` so several can sit in
+one share folder. And `--anonymize` renders from a pseudonymised copy that is
+swept for leaks first: the real snapshot stays on the jump host, because drift
+compares the real names (0014).
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import socket
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+from . import anonymize as anonymizer
+from . import rules
+from .collect import Dialler, Discovery
+from .config import Config, ConfigError, Credentials, credentials, load
+from .dial import SessionLayerMissing, sessions
+from .drift import compare
+from .layers import LAYERS, layer_by_key
+from .layout import arrange
+from .locate import Locator
+from .model import SEVERITY_ORDER, Plan, RunInfo
+from .render import drawio, html, svg, term
+from .site import Placement, place, regroup
+from .store import RunStore, StoreError
+
+TOOL_VERSION = "0.2.0"
+ALL = "all"  # the name of the artifact that holds every site at once
+
+
+class CliError(Exception):
+    """Something the person can fix, reported as one line and exit code 2."""
+
+
+def main(argv: list[str] | None = None, *, dialler: Dialler | None = None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.handler(args, dialler))
+    except (CliError, ConfigError, StoreError, SessionLayerMissing) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:  # pragma: no cover - a person pressing ctrl-c
+        print("stopped", file=sys.stderr)
+        return 130
+
+
+# ----------------------------------------------------------------- the commands
+
+
+def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
+    config = _config(args)
+    seed = args.seed or config.seed
+    if not seed:
+        raise CliError("no seed: give one as an argument or put it in netmapper.toml")
+
+    options = config.options(
+        expand=not args.no_expand,
+        max_hops=args.depth,
+        areas=args.area,
+        only_sites=args.site,
+    )
+    if args.workers:
+        options = replace(options, workers=args.workers)
+    if args.pace:
+        options = replace(options, pace=args.pace)
+
+    live, who = _session(args, dialler)
+    store = RunStore(args.out or config.plans)
+
+    run = RunInfo(
+        run_id=store.next_run_id(),
+        started="",
+        seed=seed,
+        ran_as=who.username if who is not None else getpass.getuser(),
+        host=socket.gethostname(),
+        tool_version=TOOL_VERSION,
+    )
+    print(f"reading {seed} ...", file=sys.stderr)
+    plan = Discovery(live, options=options).run(seed, run)
+
+    placement = place(plan.devices, config.sites)
+    for device_id, site in placement.site_of.items():
+        plan.devices[device_id].site = site
+    rules.annotate(plan)
+
+    directory = store.save(plan)
+    written = _write_artifacts(plan, placement, store, args)
+
+    print(term.summary(plan, placement))
+    print()
+    print(f"snapshot  {directory / 'run.json'}")
+    for path in written:
+        print(f"written   {path}")
+    return 1 if any(f.severity == "critical" for f in plan.findings) else 0
+
+
+def _find(args: argparse.Namespace, dialler: Dialler | None) -> int:
+    config = _config(args)
+    store = RunStore(args.out or config.plans)
+    plan = store.load(args.run)
+
+    live, _ = _session(args, dialler)
+    locator = Locator(
+        plan=plan,
+        dialler=live,
+        pace=config.pace,
+        resolve_names=not args.no_dns,
+    )
+    answer = locator.find(args.reference, start=args.start)
+    print(term.find_answer(answer))
+    return 0 if answer.found else 1
+
+
+def _drift(args: argparse.Namespace, _dialler: Dialler | None) -> int:
+    config = _config(args)
+    store = RunStore(args.out or config.plans)
+    current = store.load(args.run)
+    previous = store.load(args.against) if args.against else store.previous_to(current.run.run_id)
+    if previous is None:
+        raise CliError(
+            f"{current.run.run_id} is the only run there is, so there is nothing to "
+            f"compare it against. Drift needs a previous plan (decision 0014)."
+        )
+    drift = compare(previous, current)
+    print(term.drift_report(drift))
+    return 1 if drift.changes else 0
+
+
+def _runs(args: argparse.Namespace, _dialler: Dialler | None) -> int:
+    config = _config(args)
+    store = RunStore(args.out or config.plans)
+    print(term.runs(store.list_runs(), str(store.base)))
+    return 0
+
+
+def _show(args: argparse.Namespace, _dialler: Dialler | None) -> int:
+    config = _config(args)
+    store = RunStore(args.out or config.plans)
+    plan = store.load(args.run)
+    if args.device:
+        device = plan.find_device(args.device)
+        if device is None:
+            raise CliError(f"no device in {plan.run.run_id} matches {args.device!r}")
+        print(term.device_detail(plan, device))
+        return 0
+    print(term.summary(plan, place(plan.devices, config.sites)))
+    if plan.findings:
+        print()
+        print(f"{len(plan.findings)} findings, worst first")
+    return 0
+
+
+# -------------------------------------------------------------------- artifacts
+
+
+def _write_artifacts(
+    plan: Plan, placement: Placement, store: RunStore, args: argparse.Namespace
+) -> list[Path]:
+    """The whole plan as one set of files, and one set per site if asked for.
+
+    DESIGN section 1 says a plan is written per site, and that is right for
+    carrying one site to a meeting - but it is the wrong default. The whole plan
+    is the only place a link between two sites is drawn, and a dozen sites times
+    two files times four SVG layers is a folder nobody opens. So `plan` writes
+    the whole plan, and `--per-site` adds the per-site sets.
+    """
+    shown, note = _to_show(plan, args)
+    if shown is not plan:
+        # The pseudonymous copy has new device ids and new site labels, so the
+        # placement worked out for the real plan does not fit it. Its devices
+        # carry their own (pseudonymous) site, which is what to group by.
+        placement = regroup(shown.devices)
+    written = _write_one(shown, placement, store, args, site=ALL, title=note)
+    if args.per_site:
+        for site in placement.sites():
+            subject, subject_placement = _only(shown, placement, site)
+            written.extend(
+                _write_one(subject, subject_placement, store, args, site=site, title=note)
+            )
+    return written
+
+
+def _write_one(
+    plan: Plan,
+    placement: Placement,
+    store: RunStore,
+    args: argparse.Namespace,
+    *,
+    site: str,
+    title: str,
+) -> list[Path]:
+    geometry = arrange(plan.devices, placement)
+    heading = f"{args.title or 'network plan'}{'' if site == ALL else f' - {site}'}"
+    written: list[Path] = []
+
+    page = store.artifact_path(plan, site, "html", args.out_dir)
+    page.write_text(
+        html.render(plan, geometry, title=heading + title, placement=placement),
+        encoding="utf-8",
+    )
+    written.append(page)
+
+    editable = store.artifact_path(plan, site, "drawio", args.out_dir)
+    editable.write_text(drawio.render(plan, geometry, title=heading), encoding="utf-8")
+    written.append(editable)
+
+    if args.svg:
+        for layer in LAYERS:
+            path = store.artifact_path(plan, f"{site}-{layer.key}", "svg", args.out_dir)
+            path.write_text(svg.render(plan, geometry, layer, title=heading), encoding="utf-8")
+            written.append(path)
+    return written
+
+
+def _to_show(plan: Plan, args: argparse.Namespace) -> tuple[Plan, str]:
+    """The plan as it will be rendered: the real one, or a swept pseudonym of it."""
+    if not args.anonymize:
+        return (plan, "")
+    anonymous, vault = anonymizer.anonymize(plan)
+    leaks = anonymizer.leaks(anonymous, vault)
+    if leaks:
+        raise CliError(
+            "anonymising left something behind, so nothing was written:\n  " + "\n  ".join(leaks)
+        )
+    return (anonymous, " (anonymised)")
+
+
+def _only(plan: Plan, placement: Placement, site: str) -> tuple[Plan, Placement]:
+    """The part of a plan that is one site: its devices, its links, its findings."""
+    groups = tuple(group for group in placement.groups if group.site == site)
+    members = {device_id for group in groups for device_id in group.members}
+    devices = {
+        device_id: device for device_id, device in plan.devices.items() if device_id in members
+    }
+    links = [link for link in plan.links if link.a in members and link.b in members]
+    findings = [
+        finding
+        for finding in plan.findings
+        if not finding.devices or members & set(finding.devices)
+    ]
+    findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.rule, f.title))
+    return (
+        Plan(run=plan.run, devices=devices, links=links, findings=findings),
+        Placement(
+            site_of={k: v for k, v in placement.site_of.items() if k in members},
+            groups=groups,
+        ),
+    )
+
+
+# ------------------------------------------------------------------ the parsing
+
+
+def _session(
+    args: argparse.Namespace, dialler: Dialler | None
+) -> tuple[Dialler, Credentials | None]:
+    """The dialler to use, and who it logs in as.
+
+    A dialler passed in is a test or a caller that has its own; otherwise the
+    person at the keyboard is asked and the session layer is imported (0020).
+    """
+    if dialler is not None:
+        return (dialler, None)
+    who = _credentials(args)
+    return (sessions(who.username, who.password), who)
+
+
+def _config(args: argparse.Namespace) -> Config:
+    return load(args.config)
+
+
+def _credentials(args: argparse.Namespace) -> Credentials:
+    return credentials(args.user, ask=not args.no_prompt)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="netmapper",
+        description=(
+            "Network plans for Extreme Fabric Engine networks, drawn from the network "
+            "itself. Read-only: only show commands, ever."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"netmapper {TOOL_VERSION}")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def common(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--config", metavar="FILE", help="a netmapper.toml to read")
+        sub.add_argument("--out", metavar="DIR", help="where runs are kept")
+
+    def login(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--user", default="", metavar="NAME", help="who to log in as")
+        sub.add_argument(
+            "--no-prompt",
+            action="store_true",
+            help="fail instead of asking for a password (NETMAPPER_PASSWORD must be set)",
+        )
+
+    plan = commands.add_parser("plan", help="read the network and write a plan")
+    common(plan)
+    login(plan)
+    plan.add_argument("seed", nargs="?", default="", help="the switch to start from")
+    plan.add_argument("--title", default="", metavar="TEXT", help="heading for the plan")
+    plan.add_argument("--out-dir", type=Path, metavar="DIR", help="write the files here instead")
+    plan.add_argument("--svg", action="store_true", help="also write one SVG per layer")
+    plan.add_argument(
+        "--per-site",
+        action="store_true",
+        help="also write one plan per site, as well as the whole one",
+    )
+    plan.add_argument(
+        "--anonymize",
+        action="store_true",
+        help="render pseudonyms: no host names, addresses or serials (decision 0019)",
+    )
+    plan.add_argument("--depth", type=int, metavar="N", help="read no further than N hops out")
+    plan.add_argument(
+        "--area", action="append", default=[], metavar="AREA", help="only read this SPB area"
+    )
+    plan.add_argument(
+        "--site", action="append", default=[], metavar="SITE", help="only read this site"
+    )
+    plan.add_argument(
+        "--no-expand", action="store_true", help="read the fabric only, follow no LLDP"
+    )
+    plan.add_argument("--workers", type=int, metavar="N", help="sessions at a time (default 4)")
+    plan.add_argument("--pace", type=float, metavar="SECONDS", help="wait before each session")
+    plan.set_defaults(handler=_plan)
+
+    find = commands.add_parser("find", help="which switch and port an end device is on")
+    common(find)
+    login(find)
+    find.add_argument("reference", help="a MAC, an address, or a host name")
+    find.add_argument("--run", default="latest", help="which stored run to read devices from")
+    find.add_argument("--start", default="", metavar="DEVICE", help="ask this switch first")
+    find.add_argument("--no-dns", action="store_true", help="do not resolve host names")
+    find.set_defaults(handler=_find)
+
+    drift = commands.add_parser("drift", help="what changed since the previous plan")
+    common(drift)
+    drift.add_argument("--run", default="latest", help="the newer run")
+    drift.add_argument("--against", default="", help="the older run (default: the one before)")
+    drift.set_defaults(handler=_drift)
+
+    runs = commands.add_parser("runs", help="list the stored runs")
+    common(runs)
+    runs.set_defaults(handler=_runs)
+
+    show = commands.add_parser("show", help="a stored run, or one device in it")
+    common(show)
+    show.add_argument("device", nargs="?", default="", help="name, address or id")
+    show.add_argument("--run", default="latest", help="which stored run to read")
+    show.set_defaults(handler=_show)
+
+    return parser
+
+
+def layer_names() -> list[str]:
+    """Kept for `--layer` style arguments and for `layer_by_key`'s error message."""
+    return [layer.key for layer in LAYERS]
+
+
+__all__ = ["CliError", "layer_by_key", "layer_names", "main"]

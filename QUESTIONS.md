@@ -3,44 +3,47 @@
 Everything else was decided and written. These are the ones that are not the
 code's to make: they need a person who knows the estate, the other tools, or
 what this is for. Each says what I did in the meantime, so nothing is blocked
-waiting for an answer - but the first two are the difference between a tool that
-reads captures and a tool that reads your network.
+waiting for an answer.
 
 Ordered by how much is riding on them.
 
 ---
 
-## 1. `fabric_weft.session` does not exist yet. Shall I write it, and where?
+## 1. `show-session` has no commits and no tests. Is it mine to finish?
 
-**The situation.** 0017 and 0020 say netmapper writes no session code of its
-own, not even temporarily: the read-only guard that four tools in this estate
-promise their users belongs in one place, and that place is
-`fabric-weft[session]`. I kept to that. `src/netmapper/dial.py` is an import and
-a contract, nothing else, and until the extra exists every path that needs a
-live device stops with one sentence naming what to install.
+**What I found.** You asked me to write the session layer into fabric-weft, per
+decision 0020. It is already written somewhere else: `../show-session` holds the
+extraction 0017 asked for - the runner contract with the read-only guard, the
+live `SshRunner` with its five phases, the offline and dry-run runners, the BOSS
+Ctrl-Y ritual, the circuit breaker, profiles for VOSS, ERS and Junos. Its own
+decision 0001 names netmapper as a consumer and rejects "vendoring into
+netmapper" as "the fourth copy with extra steps". Writing `fabric_weft.session`
+would have been the fifth copy, and it would also have contradicted
+fabric-weft's own decision 0002, which says that library never opens a
+connection.
 
-Everything that does not need a device works today: the model, discovery over
-replayed captures, grouping, the four layers, all four renderers, `find`'s walk,
-drift, the bundle, 142 tests.
+**What I did instead.** netmapper now gets its sessions from `show-session`.
+`dial.py` is a thin adapter: platform choice, one ICMP echo, and translating a
+failure into "refused" or "could not be read". Decision
+[0023](docs/decisions/0023-session-layer-is-show-session.md) records it and
+supersedes 0020. A live run works end to end today - the tested path reaches a
+real TCP connection and comes back with a one-line reason.
 
-**What I need from you.** The session layer written, into fabric-weft, by
-whoever owns that repository - or your word that I should write it there myself.
+I made two small changes inside show-session while wiring it up:
+`AuthenticationFailed` as a subclass of `ConnectionFailed`, so a refused login
+is a type rather than a string to match on; and `repr=False` on the two password
+fields, which were being printed by the dataclass repr.
 
-The contract netmapper expects is small, and `dial.py` will accept any of three
-factory names (`dialler`, `open_dialler`, `Sessions`):
+**What I need from you.** That repository has **no commits at all** and an empty
+`tests/` directory - 1,500 lines of unversioned work. Three things follow:
 
-```python
-factory(username=..., password=..., read_only=True) -> object with:
-    reachable(host) -> bool                     # one ICMP echo
-    open(host, *, device_type="") -> Runner     # Runner.run(command) -> str, .close()
-```
-
-`device_type` is netmiko's (`extreme_vsp` for Fabric Engine). If the real layer
-ends up with a different shape, `dial.py` is the only file that changes.
-
-Two things I would want it to do that netmapper cannot do for it: refuse any
-command that is not a `show` (that is the whole point of 0017), and keep the
-password out of its own `repr` and logs.
+- May I commit it, and may I write its test suite? Until it is versioned,
+  netmapper depends on something that could change under it with no history.
+- Is the name settled? Its 0001 says "renaming is cheap until the first tool
+  depends on it, so this is the user's to veto" - and netmapper is now that
+  first tool.
+- Who migrates switch-migrator and pre-migration-checker onto it? That is the
+  point of the exercise, and it is not netmapper's work.
 
 ## 2. Is per-site output still what you want, now that you can see one?
 
@@ -109,6 +112,22 @@ If something else is going to read it - a dashboard, a CMDB import, another
 script - say so, because then it is an interface and stops being free to change.
 Until you say so I will keep treating it as private.
 
+## 7. Old ERS gear needs paramiko 3.x. This machine has 5.1.
+
+show-session pins `paramiko>=3.4,<4` in its `[ssh]` extra, because 4.x dropped
+the `ssh-dss` host keys and SHA-1 key exchanges that the oldest ERS/BOSS boxes
+present as their only option. The interpreter netmapper is being developed
+against has paramiko 5.1.0, and show-session says so at session setup:
+
+    this paramiko build does not implement ssh-rsa, ssh-dss,
+    diffie-hellman-group14-sha1 ... very old ERS gear may still refuse to connect
+
+For Fabric Engine it changes nothing. It decides whether netmapper can reach a
+BOSS stackable at all, the day BOSS support arrives (question 4). If those boxes
+matter, the jump host needs the pinned paramiko - and if they do not, the pin
+can go and the estate can move on. I do not know which, and it is not a thing to
+guess on the day somebody needs the plan.
+
 ---
 
 ## Not questions - things I decided and you can overrule
@@ -127,5 +146,10 @@ Small, and listed only so nothing was changed quietly.
   against.
 - **Parallel links are drawn fanned out**, 15px apart, in all three renderers,
   so a two-member MLT looks like two cables.
-- **The bundle is a reproducible zipapp** carrying netmapper and fabric-weft but
-  not netmiko and paramiko, which are compiled and belong to the jump host.
+- **The bundle is a reproducible zipapp** carrying netmapper, fabric-weft and
+  show-session, but not netmiko and paramiko, which are compiled and belong to
+  the jump host. It refuses an interpreter older than 3.11 with one sentence
+  rather than an `ImportError` about `StrEnum`.
+- **A device that answers ICMP but opens no session is `failed`, not
+  `unreachable`.** It demonstrably answered, so "nothing is there" is the one
+  thing it is not; the reason is on the device.

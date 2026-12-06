@@ -1,79 +1,191 @@
-"""Where sessions come from - which is not here (0020).
+"""Where sessions come from - which is not here (0017, 0023).
 
-netmapper writes no runner of its own, not even a temporary one. That was
-decided twice: 0017 extracted the session layer because four tools in this
-estate had four copies of it, and 0020 put it inside fabric-weft as
-`fabric_weft.session`, behind an optional extra, so the read-only guard every
-one of those tools promises its users lives in exactly one place.
+netmapper writes no runner of its own. Four tools in this estate had four copies
+of the session layer; `show-session` is the one copy they are being folded into,
+and it owns everything between "we have a host and a credential" and "we have
+the text of a `show` command": the transport, the privilege step, verified
+paging-off, retries, the circuit breaker, the BOSS login ritual - and the
+read-only guard that is the whole promise.
 
-So this module is an import and a contract, and nothing else. It names what
-netmapper needs from that layer, and when the layer is not installed it says so
-in one sentence instead of raising `ModuleNotFoundError: netmiko` at somebody.
+So this module is an adapter and nothing else. It turns a user name and a
+password into the `Dialler` that `collect` asks for, and it owns exactly three
+things that are netmapper's and not a session layer's:
 
-The contract is `collect.Dialler`:
+* **which platform to open with**, because netmapper does not know what a box is
+  until it has read `show sys-info` from it;
+* **one ICMP echo**, which is how 0002 tells a device that is off from one that
+  answered and refused us;
+* **translating a failure** into `DialFailed`, so that "login refused" and
+  "unreachable" stay different facts on the plan (0005).
 
-    reachable(host) -> bool          one ICMP echo, to tell down from unreadable
-    open(host, device_type="") -> Runner   a read-only session; Runner.run(command) -> str
-
-`fabric_weft.session` is expected to offer a factory that takes a user name and
-a password and returns something of that shape. Until it does, every path in
-netmapper that needs a live device raises `SessionLayerMissing` - and everything
-that does not (the model, the graph, grouping, the layers, all three renderers,
-drift, and the whole of the test suite, which replays captures) works today.
+Everything that does not need a device - the model, the graph, grouping, the
+layers, all four renderers, drift, and the whole test suite, which replays
+captures - works with no SSH stack installed at all, because show-session's core
+is standard library only and `SshRunner` is behind its `[ssh]` extra.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Protocol
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from .collect import DialFailed, Dialler
+from .platforms.base import Runner
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from .collect import Dialler
+    pass
 
-EXTRA = "fabric-weft[session]"
-FACTORY_NAMES = ("dialler", "open_dialler", "Sessions")
+EXTRA = "show-session[ssh]"
+DEFAULT_PLATFORM = "voss"
+
+PING_SECONDS = 3.0
+"""How long one echo gets. Short on purpose: it is asked once per device, and a
+device that needs longer than this to answer a ping is a finding of its own."""
 
 
 class SessionLayerMissing(Exception):
-    """The session layer is not installed, or does not offer what is needed."""
+    """The session layer is not installed, or not the shape netmapper needs."""
 
 
-class _Factory(Protocol):
-    def __call__(self, *, username: str, password: str, read_only: bool = True) -> Any: ...
+def _layer() -> Any:
+    """`show_session`, or one sentence saying what to install."""
+    try:
+        import show_session  # noqa: PLC0415 - optional at import time, by design
+    except ImportError as exc:
+        raise SessionLayerMissing(
+            f"netmapper needs the session layer to talk to a device (decision 0023); "
+            f"it writes no SSH code of its own. Install it with: pip install '{EXTRA}'"
+        ) from exc
+    return show_session
 
 
-def sessions(username: str, password: str, *, read_only: bool = True) -> Dialler:
-    """A read-only dialler from `fabric_weft.session`.
+def _ssh_runner(layer: Any) -> Any:
+    """`show_session.SshRunner`, which is the half that needs netmiko.
 
-    `read_only` is passed on and is never False from anywhere in netmapper: the
-    guard is the session layer's job (0017) and this is the only place that could
-    ask it for anything else.
+    show-session resolves it lazily so that importing the library costs nothing,
+    which means a missing SSH stack surfaces here rather than at import - and
+    `[ssh]` is exactly the extra that fixes it.
     """
     try:
-        import fabric_weft.session as layer  # noqa: PLC0415 - optional, by design
-    except ImportError as exc:  # the extra is not installed
+        return layer.SshRunner
+    except ImportError as exc:  # the core is installed, the SSH stack is not
         raise SessionLayerMissing(
-            f"netmapper needs the session layer from {EXTRA} to talk to a device "
-            f"(decision 0020); it writes no SSH code of its own. "
+            f"the session layer is installed but has no SSH stack: {exc}. "
             f"Install it with: pip install '{EXTRA}'"
         ) from exc
 
-    factory = next(
-        (getattr(layer, name) for name in FACTORY_NAMES if hasattr(layer, name)),
-        None,
-    )
-    if factory is None:
-        raise SessionLayerMissing(
-            f"{EXTRA} is installed but offers none of {', '.join(FACTORY_NAMES)}. "
-            f"netmapper needs a factory returning an object with "
-            f"reachable(host) and open(host, device_type='')."
-        )
-    built: Any = factory(username=username, password=password, read_only=read_only)
-    for required in ("reachable", "open"):
-        if not callable(getattr(built, required, None)):
-            raise SessionLayerMissing(
-                f"{EXTRA} returned {type(built).__name__}, which has no {required}()."
+
+@dataclass
+class Sessions:
+    """A read-only dialler over `show_session`.
+
+    One of these per run, shared by every worker; one `SshRunner` per device per
+    thread, which is what show-session says is safe.
+    """
+
+    username: str
+    password: str = field(repr=False)
+    platform: str = DEFAULT_PLATFORM
+    read_timeout: int = 60
+    layer: Any = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.layer is None:
+            self.layer = _layer()
+
+    # -- ICMP ---------------------------------------------------------------
+
+    def reachable(self, host: str) -> bool:
+        """One echo. False only when the host is demonstrably not answering.
+
+        Where there is no `ping` to run - a locked-down jump host, a container -
+        this says yes and lets the login decide. A device wrongly drawn as
+        unreachable is a worse answer than a login error that says what actually
+        happened (0005).
+        """
+        ping = shutil.which("ping")
+        if ping is None:
+            return True
+        count = "-n" if sys.platform.startswith("win") else "-c"
+        try:
+            done = subprocess.run(  # our own argument list, no shell
+                [ping, count, "1", host],
+                capture_output=True,
+                timeout=PING_SECONDS,
+                check=False,
             )
-    # The Dialler protocol is structural, and the two checks above are the whole
-    # of it. Anything else the layer offers is none of netmapper's business.
-    dialler: Dialler = built
+        except subprocess.TimeoutExpired:
+            return False  # no echo inside the deadline is the answer, not an error
+        except OSError:
+            return True  # cannot tell; let the login answer it
+        return done.returncode == 0
+
+    # -- the session --------------------------------------------------------
+
+    def open(self, host: str, *, device_type: str = "") -> Runner:
+        """A live read-only session, or `DialFailed` saying which kind of no.
+
+        `device_type` names the platform to open as - `voss`, `ers`, `junos`, or
+        a netmiko driver name for the same. Empty means VOSS: netmapper has not
+        read `show sys-info` yet when it opens a session, and Fabric Engine is
+        what it is for (0011).
+        """
+        layer = self.layer
+        platform = self._platform(device_type)
+        device = layer.Device(name=host, host=host, platform=platform)
+        credentials = layer.Credentials(username=self.username, password=self.password)
+        settings = layer.RunnerSettings(ssh=layer.SshSettings(read_timeout=self.read_timeout))
+        try:
+            runner: Runner = _ssh_runner(layer)(device, credentials, settings)
+        except layer.AuthenticationFailed as exc:
+            raise DialFailed(host, _reason(exc, host), refused=True) from exc
+        except layer.ConnectionFailed as exc:
+            raise DialFailed(host, _reason(exc, host)) from exc
+        return runner
+
+    def _platform(self, device_type: str) -> Any:
+        """A platform name, a netmiko driver name, or nothing, to a `Platform`."""
+        layer = self.layer
+        wanted = (device_type or self.platform).strip().lower()
+        for candidate in layer.PROFILES.values():
+            if wanted in (str(candidate.platform.value), candidate.netmiko_device_type):
+                return candidate.platform
+        raise SessionLayerMissing(
+            f"no session profile for {device_type!r}; the session layer knows "
+            f"{', '.join(sorted(p.value for p in layer.PROFILES))}"
+        )
+
+
+def _reason(exc: Exception, host: str = "") -> str:
+    """The first line of a failure, with the host said once.
+
+    show-session names the device at the front of its message and `DialFailed`
+    puts the host in front of whatever it is given, so without this the line
+    reads `10.0.0.1: 10.0.0.1: ...`.
+    """
+    text = str(exc).strip()
+    line = text.splitlines()[0] if text else exc.__class__.__name__
+    prefix = f"{host}: "
+    while host and line.startswith(prefix):
+        line = line[len(prefix) :]
+    return line
+
+
+def sessions(username: str, password: str, *, read_only: bool = True) -> Dialler:
+    """The dialler for one run.
+
+    `read_only` exists to be impossible to turn off from here: the guard is the
+    session layer's and applies to every command it is ever given (0017), so
+    there is nothing for this flag to switch. It is refused rather than ignored,
+    because a caller that passes False believes something that is not true.
+    """
+    if not read_only:
+        raise SessionLayerMissing(
+            "netmapper has no writing session to offer: every command goes through "
+            "the session layer's read-only guard, and nothing here can widen it."
+        )
+    dialler: Dialler = Sessions(username=username, password=password)
     return dialler

@@ -308,7 +308,11 @@ class Discovery:
         try:
             return _Memo(self.dialler.open(host))
         except DialFailed as exc:
-            device.status = Status.REFUSED if exc.refused else Status.UNREACHABLE
+            # Not UNREACHABLE: it answered the ping a moment ago, so "nothing is
+            # there" is the one thing this is not. Either the login was refused,
+            # or something between ICMP and a CLI prompt failed - and the
+            # device's problems say which.
+            device.status = Status.REFUSED if exc.refused else Status.FAILED
             device.problems.append(str(exc))
         except Exception as exc:  # the transport may raise anything at all
             device.status = Status.FAILED

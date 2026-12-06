@@ -93,15 +93,20 @@ class Estate:
 
     folders: dict[str, str]  # host -> capture folder
     refuses: set[str] = field(default_factory=set)  # answers ICMP, rejects the login
+    mute: set[str] = field(default_factory=set)  # answers ICMP, never gives a prompt
     down: set[str] = field(default_factory=set)  # answers nothing
     sessions: list[Replay] = field(default_factory=list)
 
     def reachable(self, host: str) -> bool:
-        return host not in self.down and (host in self.folders or host in self.refuses)
+        if host in self.down:
+            return False
+        return host in self.folders or host in self.refuses or host in self.mute
 
     def open(self, host: str, *, device_type: str = "") -> Replay:
         if host in self.refuses:
             raise DialFailed(host, "authentication failed", refused=True)
+        if host in self.mute:
+            raise DialFailed(host, "no CLI prompt within the timeout")
         if host not in self.folders:
             raise DialFailed(host, "no route to host")
         session = Replay(directory=_fixtures() / self.folders[host], name=host)

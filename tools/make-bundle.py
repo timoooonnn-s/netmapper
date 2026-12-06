@@ -6,12 +6,13 @@ outbound connection to an index is not going to happen. It does have Python.
 So the delivery that actually works is a zipapp: one file, copied over by share
 or scp, run as `python netmapper.pyz plan <seed>`.
 
-What goes in: netmapper itself, fabric-weft (stdlib only, so it travels), and
-the offline OUI table. What does not: netmiko and paramiko, which are compiled
-underneath and must match the host's Python and OpenSSL. Those are the jump
-host's own install, and `netmapper.dial` already says so in one sentence when
-they are missing - as do the parts of this tool that need no network at all
-(`show`, `drift`, re-rendering a stored run), which work from the bundle alone.
+What goes in: netmapper itself, fabric-weft and show-session (both stdlib only
+at their core, so they travel), and the offline OUI table. What does not:
+netmiko and paramiko, which are compiled underneath and must match the host's
+Python and OpenSSL. Those are the jump host's own install, and `netmapper.dial`
+already says so in one sentence when they are missing - as do the parts of this
+tool that need no network at all (`show`, `drift`, re-rendering a stored run),
+which work from the bundle alone.
 
 The archive is byte-for-byte reproducible: files in sorted order, one fixed
 timestamp, no build host anywhere in it. Two people building from the same
@@ -44,11 +45,25 @@ TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 SKIP = ("__pycache__", ".pyc", ".pyo", ".DS_Store")
 
 MAIN = """\
-# Entry point for the zipapp. Keep this boring: it runs on whatever Python the
-# jump host has, before anything of ours has had a chance to explain itself.
+# Entry point for the zipapp. Keep this boring, and 3.6-compatible: it runs on
+# whatever Python the jump host has, before anything of ours has had a chance to
+# explain itself. A jump host where `python3` is 3.6 or 3.9 is the normal case,
+# and `ImportError: cannot import name 'StrEnum'` is not a thing to hand
+# somebody at 2am - so the floor is checked here, in the one file that can still
+# be parsed and run by those versions.
 import sys
 
-from netmapper.cli import main
+MINIMUM = (3, 11)
+
+if sys.version_info < MINIMUM:
+    sys.stderr.write(
+        "netmapper needs Python %d.%d or newer; this is %s.\\n"
+        "Try another interpreter on this host, e.g. python3.11 netmapper.pyz ...\\n"
+        % (MINIMUM[0], MINIMUM[1], sys.version.split()[0])
+    )
+    sys.exit(2)
+
+from netmapper.cli import main  # noqa: E402 - only after the version check
 
 sys.exit(main())
 """
@@ -61,18 +76,38 @@ def version() -> str:
     return found.group(1) if found else "0"
 
 
-def fabric_weft() -> Path:
-    """Where fabric-weft's package lives: the sibling checkout, or the installed one."""
-    sibling = ROOT.parent / "fabric-engine-parser" / "src" / "fabric_weft"
+# The two libraries that travel with netmapper, and where to look for each:
+# the sibling checkout first, then wherever it is installed.
+LIBRARIES = {
+    "fabric_weft": (
+        "fabric-engine-parser",
+        "netmapper parses nothing without it (decision 0004)",
+    ),
+    "show_session": (
+        "show-session",
+        "netmapper opens no session without it (decision 0023)",
+    ),
+}
+
+
+def library(package: str) -> Path:
+    """Where a bundled library's package lives: the sibling checkout, or the install."""
+    checkout, why = LIBRARIES[package]
+    sibling = ROOT.parent / checkout / "src" / package
     if sibling.is_dir():
         return sibling
-    spec = importlib.util.find_spec("fabric_weft")
+    spec = importlib.util.find_spec(package)
     if spec is None or not spec.origin:
         raise SystemExit(
-            "fabric-weft is neither a sibling checkout (../fabric-engine-parser) nor "
-            "importable here, and netmapper parses nothing without it (decision 0004)."
+            f"{checkout} is neither a sibling checkout (../{checkout}) nor importable "
+            f"here, and {why}."
         )
     return Path(spec.origin).resolve().parent
+
+
+def fabric_weft() -> Path:
+    """Kept as its own name: the bundle test and older scripts call it."""
+    return library("fabric_weft")
 
 
 def wanted(path: Path) -> bool:
@@ -83,7 +118,7 @@ def contents() -> list[tuple[str, Path]]:
     """Every file that goes in, as (name inside the archive, path on disk)."""
     packages = [
         ("netmapper", ROOT / "src" / "netmapper"),
-        ("fabric_weft", fabric_weft()),
+        *((name, library(name)) for name in LIBRARIES),
     ]
     files: list[tuple[str, Path]] = []
     for name, directory in packages:

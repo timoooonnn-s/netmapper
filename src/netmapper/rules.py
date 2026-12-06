@@ -68,7 +68,8 @@ UNREAD: dict[Status, tuple[str, str, str]] = {
     Status.FAILED: (
         WARNING,
         "could not be read",
-        "The session opened and the collection broke. See the device's problems.",
+        "It answered ICMP, but no session produced output: the login did not open, "
+        "or the collection broke. See the device's problems for which.",
     ),
 }
 

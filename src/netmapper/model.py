@@ -66,9 +66,9 @@ class Status(StrEnum):
 
     READ = "read"  # logged in, collected
     SEEN = "seen"  # a neighbour described it; never logged in
-    UNREACHABLE = "unreachable"  # no ICMP, no session
+    UNREACHABLE = "unreachable"  # no ICMP: nothing at that address answered at all
     REFUSED = "refused"  # answered, but the login did not
-    FAILED = "failed"  # the session opened and the collection broke
+    FAILED = "failed"  # answered ICMP; the session never opened, or it broke
 
 
 class Role(StrEnum):

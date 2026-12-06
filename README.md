@@ -18,12 +18,24 @@ layer, not here - netmapper has no code that could send anything else.
 
 ## Getting it
 
-From a checkout, with [fabric-weft](../fabric-engine-parser) beside it:
+From a checkout, with its two sibling libraries beside it -
+[fabric-weft](../fabric-engine-parser) for parsing and
+[show-session](../show-session) for sessions:
 
 ```
 pip install -e ../fabric-engine-parser
+pip install -e ../show-session
 pip install -e .
 ```
+
+A live run also needs the SSH stack, which belongs to the session layer:
+
+```
+pip install -e '../show-session[ssh]'
+```
+
+Without it everything that needs no device still works - reading a stored run,
+drift, re-rendering - and `plan` says in one sentence what to install.
 
 Onto a jump host that cannot install anything - one file, copied over:
 
@@ -32,10 +44,11 @@ python3 tools/make-bundle.py          # -> dist/netmapper-<version>.pyz
 python3 netmapper.pyz plan gx-11-s72-p1
 ```
 
-The bundle carries netmapper and fabric-weft. It does not carry netmiko and
-paramiko, which are compiled and have to match the host's Python; the jump host
-supplies those. Everything that needs no network - `show`, `drift`, reading a
-stored run - works from the bundle alone.
+The bundle carries netmapper, fabric-weft and show-session. It does not carry
+netmiko and paramiko, which are compiled and have to match the host's Python;
+the jump host supplies those. Everything that needs no network - `show`,
+`drift`, reading a stored run - works from the bundle alone. It needs Python
+3.11 or newer and says so plainly on an older one.
 
 ## Using it
 
@@ -71,6 +84,13 @@ Useful flags:
 `plan` exits 1 when something critical is on the plan, 2 when it could not
 start. That is what to key a scheduled check off - though netmapper itself runs
 as a person, never as a service account (decision 0021).
+
+## Read-only, twice over
+
+netmapper only ever composes `show` commands, and every one of them is checked
+against the platform's read verbs by `show-session` before it reaches a
+transport. There is no flag that widens that, here or there: a command netmapper
+got wrong is refused before there is a socket.
 
 ## Credentials
 
@@ -124,7 +144,8 @@ mypy
 ```
 
 The tests need [fabric-weft](../fabric-engine-parser) as a sibling checkout for
-its captures; without it the ones that need a switch's output skip.
+its captures; without it the ones that need a switch's output skip. None of them
+need an SSH stack, a switch, or the session layer installed.
 
 Every choice in here has a numbered record in
 [docs/decisions/](docs/decisions/), and [DESIGN.md](DESIGN.md) is the shape of

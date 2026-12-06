@@ -47,6 +47,20 @@ def between(plan: Plan, a: str, b: str) -> list[Link]:
     return [link for link in plan.links if link.ends() == frozenset((a, b))]
 
 
+def test_a_box_that_pings_but_will_not_open_a_session_is_not_unreachable(
+    estate: BuildEstate,
+) -> None:
+    """ICMP already answered, so "nothing is there" is the one wrong answer.
+
+    The plan has three ways to be unread and they mean different things to
+    whoever reads it: off, refused the login, or answered and gave nothing.
+    """
+    plan = discover(estate({}, mute={SEED}))
+    device = next(iter(plan.devices.values()))
+    assert device.status is Status.FAILED
+    assert any("no CLI prompt" in problem for problem in device.problems)
+
+
 # ------------------------------------------------------------------ the roster
 
 

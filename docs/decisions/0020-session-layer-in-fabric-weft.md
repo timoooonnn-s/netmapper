@@ -1,5 +1,7 @@
 # 0020 - The session layer goes into fabric-weft
 
+**Superseded by [0023](0023-session-layer-is-show-session.md).**
+
 **2026-12-06.** Supersedes 0017 (the session layer becomes a shared library).
 
 ## Context

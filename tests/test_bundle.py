@@ -34,10 +34,11 @@ def _builder() -> types.ModuleType:
 @pytest.fixture(scope="module")
 def built(tmp_path_factory: pytest.TempPathFactory) -> Path:
     builder = _builder()
-    try:
-        builder.fabric_weft()
-    except SystemExit:
-        pytest.skip("fabric-weft is not a sibling checkout here")
+    for package in builder.LIBRARIES:
+        try:
+            builder.library(package)
+        except SystemExit:
+            pytest.skip(f"{package} is not available in this checkout")
     out: Path = builder.build(tmp_path_factory.mktemp("bundle") / "netmapper.pyz")
     return out
 
@@ -55,14 +56,31 @@ def test_the_bundle_runs_on_its_own(built: Path) -> None:
     assert done.stdout.startswith("netmapper ")
 
 
-def test_the_bundle_carries_the_parser_and_the_oui_table(built: Path) -> None:
-    """fabric-weft travels with it (stdlib only), and so does the offline vendor list."""
+def test_the_bundle_carries_both_libraries_and_the_oui_table(built: Path) -> None:
+    """The parser and the session layer travel with it, and so does the vendor list.
+
+    Both are standard library at their core, which is what makes a one-file
+    delivery possible at all; netmiko and paramiko are the jump host's own.
+    """
     names = zipfile.ZipFile(built).namelist()
     assert "netmapper/cli.py" in names
     assert any(name.startswith("fabric_weft/") for name in names)
+    assert any(name.startswith("show_session/") for name in names)
     assert "netmapper/data/oui.tsv" in names
+    assert not any(name.startswith(("netmiko/", "paramiko/")) for name in names)
 
 
 def test_two_builds_are_the_same_file(built: Path, tmp_path: Path) -> None:
     again = _builder().build(tmp_path / "again.pyz")
     assert again.read_bytes() == built.read_bytes()
+
+
+def test_an_old_python_gets_a_sentence_and_not_a_traceback(built: Path) -> None:
+    """A jump host where `python3` is 3.9 is the normal case, not the odd one.
+
+    The check lives in the zipapp's entry point because that is the only file
+    an interpreter that old can still parse before our own imports fail.
+    """
+    entry = zipfile.ZipFile(built).read("__main__.py").decode()
+    assert "MINIMUM = (3, 11)" in entry
+    assert entry.index("sys.exit(2)") < entry.index("from netmapper.cli import main")

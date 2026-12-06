@@ -3,13 +3,13 @@
 *A network plan of an Extreme Fabric Engine network, drawn from the network itself.*
 
 **Status:** rebuilt and complete for Fabric Engine. Discovery, the four layers,
-all four renderers, `find`, `drift`, `--anonymize` and the jump-host bundle are
-written and tested against real captures. The one thing missing is live
-sessions: netmapper writes no SSH of its own and waits on `fabric-weft[session]`
-(0020), so today it reads replayed captures and stored runs, and says in one
-sentence what to install the moment it is asked to dial. Every choice below has
-a record in [docs/decisions/](docs/decisions/); the numbers in brackets point at
-it. Read [0001](docs/decisions/0001-rebuild.md) for why the first one went, and
+all four renderers, `find`, `drift`, `--anonymize`, the jump-host bundle and
+live sessions are written and tested. netmapper still writes no SSH of its own:
+sessions come from `show-session`, the estate's shared read-only session layer
+(0023), and everything else runs against replayed captures with no SSH stack
+installed at all. Every choice below has a record in
+[docs/decisions/](docs/decisions/); the numbers in brackets point at it. Read
+[0001](docs/decisions/0001-rebuild.md) for why the first one went, and
 [QUESTIONS.md](QUESTIONS.md) for what is waiting on an answer.
 
 ---
@@ -42,7 +42,7 @@ Two things keep it worth running between audits:
 | Dependencies | Only what is already proven in this estate. (0018) |
 | Transport | SSH only. ICMP to tell down from unreadable. No SNMP. (0002) |
 | Parsing | From fabric-weft. None here. (0004) |
-| Sessions | From `fabric-weft[session]`. None here. (0020) |
+| Sessions | From `show-session`, with its read-only guard. None here. (0017, 0023) |
 | Delivery | `pip install -e .`, or the one-file bundle for a jump host |
 | Credentials | Env or `getpass`. Never on disk. Runs as a person, never scheduled. (0021) |
 | Output | One file per artifact, carried to a Windows notebook by share or download. (0019) |
@@ -164,7 +164,7 @@ netmapper/
 ├── src/netmapper/
 │   ├── cli.py                  # plan / find / drift / runs / show
 │   ├── config.py               # netmapper.toml, and credentials that never touch it
-│   ├── dial.py                 # the import boundary: sessions come from fabric-weft (0020)
+│   ├── dial.py                 # the adapter onto show-session; ICMP lives here (0023)
 │   ├── model.py                # devices, links, evidence, findings
 │   ├── collect.py              # the four stages of section 3
 │   ├── platforms/              # base.py, fabric_engine.py (boss, junos: 0011)

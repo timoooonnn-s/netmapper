@@ -139,7 +139,11 @@ Small, and listed only so nothing was changed quietly.
   the same rule name the ones a peer is missing, and the measured table is in
   the README next to the flag. `plan` also warns on stderr before such a run
   and prints the file's size afterwards. No extra commands either way - the
-  tables were already being read and discarded.
+  tables were already being read and discarded. The default snapshot stays
+  **indented and readable** at your word, even though compacting it would take
+  1.24 MB to 0.66 MB: it is a file people open, and half a megabyte is not
+  worth making it unreadable. Only the verbose form is written compact, where
+  the same indenting costs 30 MB.
 - **Decision 0022 was cited by the code but never written.** It is written now:
   ARP and FDB are not in the snapshot, because a stored MAC table answers
   confidently and wrongly, and `find` reads them live instead. This narrows

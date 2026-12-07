@@ -5,9 +5,9 @@
 **Status:** rebuilt and complete for Fabric Engine. Discovery, the four layers,
 all four renderers, `find`, `drift`, `--anonymize`, the jump-host bundle and
 live sessions are written and tested. netmapper still writes no SSH of its own:
-sessions come from `show-session`, the estate's shared read-only session layer
-(0023), and everything else runs against replayed captures with no SSH stack
-installed at all. Every choice below has a record in
+sessions come from `fabric_weft.session`, the estate's shared read-only session
+layer (0024), and everything else runs against replayed captures with no SSH
+stack installed at all. Every choice below has a record in
 [docs/decisions/](docs/decisions/); the numbers in brackets point at it. Read
 [0001](docs/decisions/0001-rebuild.md) for why the first one went, and
 [QUESTIONS.md](QUESTIONS.md) for what is waiting on an answer.
@@ -42,7 +42,7 @@ Two things keep it worth running between audits:
 | Dependencies | Only what is already proven in this estate. (0018) |
 | Transport | SSH only. ICMP to tell down from unreadable. No SNMP. (0002) |
 | Parsing | From fabric-weft. None here. (0004) |
-| Sessions | From `show-session`, with its read-only guard. None here. (0017, 0023) |
+| Sessions | From `fabric_weft.session`, with its read-only guard. None here. (0017, 0024) |
 | Delivery | `pip install -e .`, or the one-file bundle for a jump host |
 | Credentials | Env or `getpass`. Never on disk. Runs as a person, never scheduled. (0021) |
 | Output | One file per artifact, carried to a Windows notebook by share or download. (0019) |
@@ -171,7 +171,7 @@ netmapper/
 ├── src/netmapper/
 │   ├── cli.py                  # plan / find / drift / runs / show
 │   ├── config.py               # netmapper.toml, and credentials that never touch it
-│   ├── dial.py                 # the adapter onto show-session; ICMP lives here (0023)
+│   ├── dial.py                 # the adapter onto fabric_weft.session; ICMP here (0024)
 │   ├── model.py                # devices, links, evidence, findings
 │   ├── collect.py              # the four stages of section 3
 │   ├── platforms/              # base.py, fabric_engine.py (boss, junos: 0011)

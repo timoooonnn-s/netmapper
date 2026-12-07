@@ -2,79 +2,45 @@
 
 Everything else was decided and written. These are the ones that are not the
 code's to make: they need a person who knows the estate, the other tools, or
-what this is for. Each says what I did in the meantime; only question 0 blocks
-anything.
+what this is for. Each says what I did in the meantime, so nothing is blocked
+waiting for an answer.
 
 Ordered by how much is riding on them.
 
 ---
 
-## 0. `../show-session` is gone from this machine. Blocking.
+## 1. The session layer moved to fabric-weft. PR #3 needs merging.
 
-**What I found.** On 7 December, after its first commit, the whole
-`/Users/admin/dev/work/show-session` directory stopped existing - checkout, git
-history and all. `pip` still lists it as an editable install pointing at that
-path, which is how a deleted directory and a working `import` can both be true
-for a while; a fresh environment cannot install netmapper at all, because
-`pyproject.toml` requires `show-session>=0.1,<0.2` and it is on no index.
+**Settled, and not by me.** `show-session` is gone - checkout, git history and
+all - and its replacement is better: the session layer now lives in fabric-weft
+as `fabric_weft.session`, extracted from switch-migrator's `connection.py`
+rather than written out again, and fabric-weft amended its own decision 0002
+(no connections, no dependencies) head-on to take it. netmiko and paramiko are
+its `[session]` extra, so `pip install fabric-weft` still installs nothing and
+the parsers still import with nothing.
 
-**What it costs right now.** netmapper's own 234 tests still pass - every one of
-them replays captures through the `Dialler` contract, so none needs the session
-layer. What is broken is everything live: `pip install -e '.[live]'`, the four
-bundle tests (they now skip with "show_session is not available"), and any run
-that actually dials a switch.
+**What I did.** netmapper points at the new address.
+[0024](docs/decisions/0024-session-layer-is-fabric-weft-session.md) records it
+and supersedes 0023. `dial.py` did not change shape - it was written as an
+adapter against a name, and both sides are the same extraction, so the names
+all matched. netmapper now depends on **one** library instead of two, the
+bundle carries one instead of two, and I verified the live path end to end:
+a real TCP attempt, `DialFailed` with a one-line reason, and the same from the
+zipapp. I did not rebuild `show-session`: two copies of one layer is the thing
+0017 exists to prevent.
 
-**What I did in the meantime.** Nothing destructive, and nothing speculative. I
-did not recreate it from memory: a session layer that only half matches the one
-that was reviewed and committed is worse than none.
+**What I need from you.**
 
-**What I need from you.** Did you delete it on purpose - moved, renamed, or the
-whole idea dropped (see question 1, which asks whether the name survives)? If it
-was not deliberate, say so and I will rebuild it: the sources and the 179 tests
-are recoverable from this project's session transcripts, which still hold the
-file contents as they were written.
-
----
-
-## 1. `show-session` has no commits and no tests. Is it mine to finish?
-
-**What I found.** You asked me to write the session layer into fabric-weft, per
-decision 0020. It is already written somewhere else: `../show-session` holds the
-extraction 0017 asked for - the runner contract with the read-only guard, the
-live `SshRunner` with its five phases, the offline and dry-run runners, the BOSS
-Ctrl-Y ritual, the circuit breaker, profiles for VOSS, ERS and Junos. Its own
-decision 0001 names netmapper as a consumer and rejects "vendoring into
-netmapper" as "the fourth copy with extra steps". Writing `fabric_weft.session`
-would have been the fifth copy, and it would also have contradicted
-fabric-weft's own decision 0002, which says that library never opens a
-connection.
-
-**What I did instead.** netmapper now gets its sessions from `show-session`.
-`dial.py` is a thin adapter: platform choice, one ICMP echo, and translating a
-failure into "refused" or "could not be read". Decision
-[0023](docs/decisions/0023-session-layer-is-show-session.md) records it and
-supersedes 0020. A live run works end to end today - the tested path reaches a
-real TCP connection and comes back with a one-line reason.
-
-I made two small changes inside show-session while wiring it up:
-`AuthenticationFailed` as a subclass of `ConnectionFailed`, so a refused login
-is a type rather than a string to match on; and `repr=False` on the two password
-fields, which were being printed by the dataclass repr.
-
-**Since then**, on your word: show-session has its first commit and a test
-suite - 179 tests, no device and no network in any of them, ruff and mypy
-`--strict` clean. The guard has the most of it: every verb that reads on one
-platform and writes on another is pinned as refused on all of them.
-
-**What I still need from you.**
-
-- **Is the name settled?** Its 0001 says "renaming is cheap until the first tool
-  depends on it, so this is the user's to veto" - and netmapper is now that
-  first tool, so the window is closing.
-- **Who migrates switch-migrator and pre-migration-checker onto it?** That is
-  the point of the exercise and the only way the estate ends up with one copy
-  rather than four. It is not netmapper's work, and 0001 wants it one tool at a
-  time with its own pull request each.
+- **Merge [PR #3](https://github.com/timoooonnn-s/fabric-engine-parser/pull/3)
+  on fabric-engine-parser.** Until it does, `fabric_weft.session` exists only on
+  the `session-layer` branch. Anyone on `main` gets a netmapper that parses and
+  renders perfectly and cannot dial anything - with one sentence saying so,
+  which is the designed failure, but still a failure.
+- **Who migrates switch-migrator, pre-migration-checker and TRuffle onto it?**
+  That is the point of the exercise and the only way the estate ends up with
+  one copy rather than four. You said switch-migrator is yours. The other two
+  are still unassigned, and fabric-weft's 0028 wants them one at a time with a
+  pull request each.
 
 ## 2. Is per-site output still what you want, now that you can see one?
 
@@ -145,10 +111,10 @@ Until you say so I will keep treating it as private.
 
 ## 7. Old ERS gear needs paramiko 3.x. This machine has 5.1.
 
-show-session pins `paramiko>=3.4,<4` in its `[ssh]` extra, because 4.x dropped
-the `ssh-dss` host keys and SHA-1 key exchanges that the oldest ERS/BOSS boxes
-present as their only option. The interpreter netmapper is being developed
-against has paramiko 5.1.0, and show-session says so at session setup:
+fabric-weft pins `paramiko>=3.4,<4` in its `[session]` extra, because 4.x
+dropped the `ssh-dss` host keys and SHA-1 key exchanges that the oldest ERS/BOSS
+boxes present as their only option. The interpreter netmapper is being developed
+against has paramiko 5.1.0, and the session layer says so at session setup:
 
     this paramiko build does not implement ssh-rsa, ssh-dss,
     diffie-hellman-group14-sha1 ... very old ERS gear may still refuse to connect
@@ -177,9 +143,9 @@ Small, and listed only so nothing was changed quietly.
   against.
 - **Parallel links are drawn fanned out**, 15px apart, in all three renderers,
   so a two-member MLT looks like two cables.
-- **The bundle is a reproducible zipapp** carrying netmapper, fabric-weft and
-  show-session, but not netmiko and paramiko, which are compiled and belong to
-  the jump host. It refuses an interpreter older than 3.11 with one sentence
+- **The bundle is a reproducible zipapp** carrying netmapper and fabric-weft -
+  parsers and session layer both - but not netmiko and paramiko, which are
+  compiled and belong to the jump host. It refuses an interpreter older than 3.11 with one sentence
   rather than an `ImportError` about `StrEnum`.
 - **A device that answers ICMP but opens no session is `failed`, not
   `unreachable`.** It demonstrably answered, so "nothing is there" is the one

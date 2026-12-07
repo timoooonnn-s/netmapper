@@ -9,17 +9,16 @@ description = "Network plans for Extreme Fabric Engine networks, drawn from the 
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    # Both our own, from the sibling checkouts (../fabric-engine-parser,
-    # ../show-session) or the bundle, never from an index.
-    # Parsing is fabric-weft's (0004); sessions are show-session's (0023), and
-    # netmiko and paramiko are its [ssh] extra, not netmapper's dependencies.
+    # Ours, from the sibling checkout (../fabric-engine-parser) or the bundle,
+    # never from an index. Parsing is fabric-weft's (0004) and so are sessions
+    # (0024, and fabric-weft's own 0028); netmiko and paramiko are its
+    # [session] extra, not netmapper's dependencies.
     "fabric-weft>=0.1,<0.2",
-    "show-session>=0.1,<0.2",
 ]
 
 [project.optional-dependencies]
 # A live run needs the SSH stack, which belongs to the session layer.
-live = ["show-session[ssh]>=0.1,<0.2"]
+live = ["fabric-weft[session]>=0.1,<0.2"]
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
 
 [project.scripts]
@@ -39,13 +38,6 @@ pythonpath = ["src"]
 files = ["src", "tests", "tools"]
 python_version = "3.11"
 strict = true
-
-# The session layer is a sibling checkout that need not be installed to run the
-# tests (decision 0023). `netmapper.dial` is the only place that imports it, and
-# it turns a missing one into one sentence.
-[[tool.mypy.overrides]]
-module = ["show_session", "show_session.*"]
-ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 100

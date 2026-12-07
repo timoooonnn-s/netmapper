@@ -1,11 +1,11 @@
-"""Where sessions come from - which is not here (0017, 0023).
+"""Where sessions come from - which is not here (0017, 0024).
 
 netmapper writes no runner of its own. Four tools in this estate had four copies
-of the session layer; `show-session` is the one copy they are being folded into,
-and it owns everything between "we have a host and a credential" and "we have
-the text of a `show` command": the transport, the privilege step, verified
-paging-off, retries, the circuit breaker, the BOSS login ritual - and the
-read-only guard that is the whole promise.
+of the session layer; `fabric_weft.session` is the one copy they are being
+folded into, and it owns everything between "we have a host and a credential"
+and "we have the text of a `show` command": the transport, the privilege step,
+verified paging-off, retries, the circuit breaker, the BOSS login ritual - and
+the read-only guard that is the whole promise.
 
 So this module is an adapter and nothing else. It turns a user name and a
 password into the `Dialler` that `collect` asks for, and it owns exactly three
@@ -20,8 +20,9 @@ things that are netmapper's and not a session layer's:
 
 Everything that does not need a device - the model, the graph, grouping, the
 layers, all four renderers, drift, and the whole test suite, which replays
-captures - works with no SSH stack installed at all, because show-session's core
-is standard library only and `SshRunner` is behind its `[ssh]` extra.
+captures - works with no SSH stack installed at all, because the session
+layer's core is standard library only and `SshRunner` is behind fabric-weft's
+`[session]` extra.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ from .platforms.base import Runner
 if TYPE_CHECKING:  # pragma: no cover - typing only
     pass
 
-EXTRA = "show-session[ssh]"
+EXTRA = "fabric-weft[session]"
 DEFAULT_PLATFORM = "voss"
 
 PING_SECONDS = 3.0
@@ -51,19 +52,19 @@ class SessionLayerMissing(Exception):
 
 
 def _layer() -> Any:
-    """`show_session`, or one sentence saying what to install."""
+    """`fabric_weft.session`, or one sentence saying what to install."""
     try:
-        import show_session  # noqa: PLC0415 - optional at import time, by design
+        from fabric_weft import session  # noqa: PLC0415 - optional at import time, by design
     except ImportError as exc:
         raise SessionLayerMissing(
-            f"netmapper needs the session layer to talk to a device (decision 0023); "
+            f"netmapper needs the session layer to talk to a device (decision 0024); "
             f"it writes no SSH code of its own. Install it with: pip install '{EXTRA}'"
         ) from exc
-    return show_session
+    return session
 
 
 def _ssh_runner(layer: Any) -> Any:
-    """`show_session.SshRunner`, which is the half that needs netmiko.
+    """`fabric_weft.session.SshRunner`, which is the half that needs netmiko.
 
     The session layer imports netmiko inside the connect itself, so an installed
     core with no SSH stack fails at the first dial as a `ConnectionFailed` whose
@@ -80,10 +81,10 @@ def _ssh_runner(layer: Any) -> Any:
 
 @dataclass
 class Sessions:
-    """A read-only dialler over `show_session`.
+    """A read-only dialler over `fabric_weft.session`.
 
     One of these per run, shared by every worker; one `SshRunner` per device per
-    thread, which is what show-session says is safe.
+    thread, which is what the session layer says is safe.
     """
 
     username: str
@@ -162,7 +163,7 @@ class Sessions:
 def _reason(exc: Exception, host: str = "") -> str:
     """The first line of a failure, with the host said once.
 
-    show-session names the device at the front of its message and `DialFailed`
+    The session layer names the device at the front of its message, and `DialFailed`
     puts the host in front of whatever it is given, so without this the line
     reads `10.0.0.1: 10.0.0.1: ...`.
     """

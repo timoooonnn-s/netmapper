@@ -57,16 +57,17 @@ def test_the_bundle_runs_on_its_own(built: Path) -> None:
     assert done.stdout.startswith("netmapper ")
 
 
-def test_the_bundle_carries_both_libraries_and_the_oui_table(built: Path) -> None:
-    """The parser and the session layer travel with it, and so does the vendor list.
+def test_the_bundle_carries_the_library_and_the_oui_table(built: Path) -> None:
+    """The parsers and the session layer travel with it, and so does the vendor list.
 
-    Both are standard library at their core, which is what makes a one-file
-    delivery possible at all; netmiko and paramiko are the jump host's own.
+    Both halves of fabric-weft are standard library at their core, which is what
+    makes a one-file delivery possible at all; netmiko and paramiko are the jump
+    host's own (0024).
     """
     names = zipfile.ZipFile(built).namelist()
     assert "netmapper/cli.py" in names
     assert any(name.startswith("fabric_weft/") for name in names)
-    assert any(name.startswith("show_session/") for name in names)
+    assert any(name.startswith("fabric_weft/session/") for name in names)
     assert "netmapper/data/oui.tsv" in names
     assert not any(name.startswith(("netmiko/", "paramiko/")) for name in names)
 

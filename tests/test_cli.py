@@ -188,8 +188,8 @@ def test_drift_reports_the_cables_that_appeared(
 
 
 def test_a_live_command_without_the_session_layer_says_what_to_install(plans: Path) -> None:
-    """0023: netmapper writes no SSH of its own, and says so in one sentence."""
-    if importlib.util.find_spec("show_session") is not None:  # pragma: no cover
+    """0024: netmapper writes no SSH of its own, and says so in one sentence."""
+    if importlib.util.find_spec("fabric_weft.session") is not None:  # pragma: no cover
         pytest.skip("the session layer is installed, so this path dials for real")
     assert run(["plan", SEED, "--no-prompt"], plans) == 2
 

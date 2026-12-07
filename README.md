@@ -18,20 +18,19 @@ layer, not here - netmapper has no code that could send anything else.
 
 ## Getting it
 
-From a checkout, with its two sibling libraries beside it -
-[fabric-weft](../fabric-engine-parser) for parsing and
-[show-session](../show-session) for sessions:
+From a checkout, with its sibling library beside it -
+[fabric-weft](../fabric-engine-parser), which carries both the parsers and the
+session layer:
 
 ```
 pip install -e ../fabric-engine-parser
-pip install -e ../show-session
 pip install -e .
 ```
 
 A live run also needs the SSH stack, which belongs to the session layer:
 
 ```
-pip install -e '../show-session[ssh]'
+pip install -e '../fabric-engine-parser[session]'
 ```
 
 Without it everything that needs no device still works - reading a stored run,
@@ -44,7 +43,8 @@ python3 tools/make-bundle.py          # -> dist/netmapper-<version>.pyz
 python3 netmapper.pyz plan gx-11-s72-p1
 ```
 
-The bundle carries netmapper, fabric-weft and show-session. It does not carry
+The bundle carries netmapper and fabric-weft, parsers and session layer both.
+It does not carry
 netmiko and paramiko, which are compiled and have to match the host's Python;
 the jump host supplies those. Everything that needs no network - `show`,
 `drift`, reading a stored run - works from the bundle alone. It needs Python
@@ -88,7 +88,7 @@ as a person, never as a service account (decision 0021).
 ## Read-only, twice over
 
 netmapper only ever composes `show` commands, and every one of them is checked
-against the platform's read verbs by `show-session` before it reaches a
+against the platform's read verbs by `fabric_weft.session` before it reaches a
 transport. There is no flag that widens that, here or there: a command netmapper
 got wrong is refused before there is a socket.
 

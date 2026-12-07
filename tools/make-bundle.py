@@ -6,8 +6,9 @@ outbound connection to an index is not going to happen. It does have Python.
 So the delivery that actually works is a zipapp: one file, copied over by share
 or scp, run as `python netmapper.pyz plan <seed>`.
 
-What goes in: netmapper itself, fabric-weft and show-session (both stdlib only
-at their core, so they travel), and the offline OUI table. What does not:
+What goes in: netmapper itself and fabric-weft - parsers and session layer
+both, stdlib only at their core, so they travel - and the offline OUI table.
+What does not:
 netmiko and paramiko, which are compiled underneath and must match the host's
 Python and OpenSSL. Those are the jump host's own install, and `netmapper.dial`
 already says so in one sentence when they are missing - as do the parts of this
@@ -76,16 +77,13 @@ def version() -> str:
     return found.group(1) if found else "0"
 
 
-# The two libraries that travel with netmapper, and where to look for each:
-# the sibling checkout first, then wherever it is installed.
+# The library that travels with netmapper, and where to look for it: the
+# sibling checkout first, then wherever it is installed. It carries the session
+# layer as `fabric_weft.session` (0024), so there is one of these, not two.
 LIBRARIES = {
     "fabric_weft": (
         "fabric-engine-parser",
-        "netmapper parses nothing without it (decision 0004)",
-    ),
-    "show_session": (
-        "show-session",
-        "netmapper opens no session without it (decision 0023)",
+        "netmapper parses nothing and opens no session without it (0004, 0024)",
     ),
 }
 

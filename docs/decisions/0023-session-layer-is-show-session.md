@@ -1,5 +1,9 @@
 # 0023 - The session layer is `show-session`, not `fabric_weft.session`
 
+**Superseded by [0024](0024-session-layer-is-fabric-weft-session.md):** the
+layer landed in fabric-weft, which amended its own 0002 to take it, and this
+repository no longer exists.
+
 **2026-12-06**
 
 **Supersedes [0020](0020-session-layer-in-fabric-weft.md).**

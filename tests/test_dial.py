@@ -1,4 +1,4 @@
-"""The adapter onto the session layer (0023).
+"""The adapter onto the session layer (0024).
 
 There is no switch here and no SSH stack needed: what is worth testing is the
 three things the adapter actually owns - which platform a session opens as,
@@ -6,9 +6,10 @@ what one ICMP echo means, and whether a failure comes back as "refused" or as
 "unreachable", which is the difference between two very different lines on a
 plan (0005).
 
-The session layer itself is tested in its own repository. A fake stands in for
-it here, shaped exactly like the part of `show_session` this module touches, so
-these tests say what netmapper asks for rather than what netmiko does.
+The session layer itself is tested in fabric-weft, where it lives. A fake
+stands in for it here, shaped exactly like the part of `fabric_weft.session`
+this module touches, so these tests say what netmapper asks for rather than
+what netmiko does.
 """
 
 from __future__ import annotations
@@ -64,7 +65,7 @@ class FakeRunner:
 
 @dataclass
 class FakeLayer:
-    """What `show_session` looks like from inside `dial`, and nothing more."""
+    """What `fabric_weft.session` looks like from inside `dial`, nothing more."""
 
     fail: Exception | None = None
     opened: list[dict[str, Any]] = None  # type: ignore[assignment]
@@ -208,18 +209,24 @@ def test_with_no_ping_to_run_the_login_decides(
 
 
 def test_a_missing_layer_says_what_to_install(monkeypatch: pytest.MonkeyPatch) -> None:
-    """0023: one sentence naming the extra, not `ModuleNotFoundError: netmiko`."""
+    """0024: one sentence naming the extra, not `ModuleNotFoundError: netmiko`.
+
+    The subpackage is the thing that can be absent: an old fabric-weft parses
+    perfectly well and has no `session` in it, so the import that fails is
+    `from fabric_weft import session` and not `import fabric_weft`.
+    """
     real_import = builtins.__import__
 
     def refuse(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "show_session":
-            raise ImportError("no show_session here")
+        fromlist = args[2] if len(args) > 2 else kwargs.get("fromlist") or ()
+        if name == "fabric_weft" and "session" in fromlist:
+            raise ImportError("this fabric-weft has no session layer")
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", refuse)
     with pytest.raises(SessionLayerMissing) as raised:
         sessions("reader", "s3cret")
-    assert "show-session[ssh]" in str(raised.value)
+    assert "fabric-weft[session]" in str(raised.value)
 
 
 def test_there_is_no_writing_session_to_ask_for() -> None:

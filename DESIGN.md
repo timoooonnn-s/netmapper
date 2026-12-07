@@ -12,6 +12,11 @@ stack installed at all. Every choice below has a record in
 [0001](docs/decisions/0001-rebuild.md) for why the first one went, and
 [QUESTIONS.md](QUESTIONS.md) for what is waiting on an answer.
 
+This document is the shape of the thing and the reasons for it. What it *does* -
+every command, flag, config key, output file and finding - is
+[docs/REFERENCE.md](docs/REFERENCE.md); how to work on it is
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
 ---
 
 ## 1. What it is for
@@ -177,7 +182,7 @@ and not the default (0027): `--with-routes` keeps every prefix, runs no extra
 command, and turns a 1.2 MB snapshot into a 16 MB one at a thousand prefixes a
 VRF. With it, the rule names the prefixes a peer is missing and the ones it
 cannot forward, and `drift` names the prefixes a VRF gained and lost. The
-README has the measured table; the artifacts somebody reads are unchanged
+reference has the measured table; the artifacts somebody reads are unchanged
 either way, because the routes live in `run.json` alone.
 
 ## 8. Layout

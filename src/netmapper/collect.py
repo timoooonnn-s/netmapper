@@ -26,7 +26,7 @@ transport contract, and the implementation of it comes from the session layer
 from __future__ import annotations
 
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -47,6 +47,7 @@ from .model import (
 )
 from .platforms import PLATFORMS
 from .platforms.base import Claim, Collected, FabricMember, Platform, Runner
+from .platforms.fabric_engine import KEY as FABRIC_ENGINE
 from .site import SiteRules
 
 PROBE = "show sys-info"
@@ -97,10 +98,23 @@ class Options:
     workers: int = 4  # sessions at once; a bounded pool, never one per device
     pace: float = 0.0  # seconds each session waits before it opens (0021)
     # A guard against a runaway crawl, not a target: 150+ nodes is the plan
-    # (0012). It counts sessions, not nodes - a roster of a thousand members
-    # costs nothing, and logging in to a thousand boxes is a different matter.
-    max_sessions: int = 500
+    # (0012), so 200 leaves room for an estate that grew without leaving room
+    # for a crawl that got loose. It counts sessions, not nodes - a roster of a
+    # thousand members costs nothing to know about, and logging in to a thousand
+    # boxes is a different matter (0028).
+    max_sessions: int = 200
     expand: bool = True  # follow LLDP beyond the fabric
+    # How far past the seed the LLDP crawl may wander, in hops. The fabric is
+    # not subject to it: its members are named by the roster from one login, so
+    # reading all of them is bounded and known in advance (0006). Everything
+    # else is a walk into a network nobody measured, which is the one way a run
+    # can take all afternoon, so it stops close by unless told otherwise (0028).
+    expand_hops: int = 2
+    # Read Fabric Engine and nothing else: the family netmapper is sure of
+    # (0011). A device LLDP calls something else is never dialled; one that
+    # turns out to be something else is left after the banner, before any
+    # command runs (0028).
+    fabric_engine_only: bool = False
     oui_file: str | None = None  # a local IEEE file, if one is configured (0005)
     # Keep every VRF's prefixes rather than a count (0027). Off, because it
     # is the one option that changes the size of an artifact by an order of
@@ -223,10 +237,14 @@ class Discovery:
         *,
         platforms: Sequence[Platform] = PLATFORMS,
         options: Options | None = None,
+        progress: Callable[[str], None] | None = None,
     ) -> None:
         self.dialler = dialler
         self.platforms = tuple(platforms)
         self.options = options or Options()
+        # Where to say what the run is doing. A sweep of an estate is minutes of
+        # silence otherwise, and silence is indistinguishable from a hang (0028).
+        self.progress = progress
         self.index = Index()
         self.reports: list[_Reported] = []
         self.roster: dict[str, FabricMember] = {}
@@ -248,17 +266,26 @@ class Discovery:
         first = self.index.add(Device(id=seed, mgmt_address=seed))
         self._hops[id(first)] = 0
         wave = self._within_budget([first])
+        number = 0
         while wave:
+            number += 1
             self.sessions += len(wave)
+            self._say(f"wave {number}: {len(wave)} to read, {self.sessions} session(s) used")
             for device, collected in self._read_wave(wave):
                 self._absorb(device, collected)
             wave = self._within_budget(self._next_wave())
+        read = sum(1 for device in self.index.devices if device.status is Status.READ)
+        self._say(f"read {read} of {len(self.index.devices)} devices in {self.sessions} session(s)")
 
         devices = {device.id: device for device in self.index.devices}
         links = self._links()
         info.finished = _now()
         info.counts = _counts(self.index.devices, links)
         return Plan(run=info, devices=devices, links=links, findings=self._scope_findings())
+
+    def _say(self, line: str) -> None:
+        if self.progress is not None:
+            self.progress(line)
 
     def _read_wave(self, wave: Sequence[Device]) -> list[tuple[Device, Collected | None]]:
         """Read a whole wave at once, bounded. Sessions are the slow part of a run.
@@ -283,6 +310,12 @@ class Discovery:
         deep = not self.roster  # the fabric-wide tables, until one session gives them
         try:
             platform = self._identify(runner, device)
+            if self.options.fabric_engine_only and (
+                platform is None or platform.key != FABRIC_ENGINE
+            ):
+                what = platform.key if platform is not None else "not a platform we know"
+                self._note_scope(f"it is {what}, and this run reads Fabric Engine only", device)
+                return None
             if platform is None:
                 device.status = Status.FAILED
                 return None
@@ -461,10 +494,33 @@ class Discovery:
         return id(device) in self._dialable
 
     def _in_scope(self, device: Device) -> bool:
+        """The scope gates, cheapest and most certain first.
+
+        A fabric member is treated differently on purpose: the roster names
+        every one of them from one login, so reading the fabric is bounded
+        whatever its diameter, and a hop limit meant to stop a crawl should not
+        quietly cut the thing the tool is for (0006, 0028).
+        """
         options = self.options
+        in_fabric = device.system_id in self.roster
         hops = self._hops.get(id(device))
+
         if options.max_hops is not None and (hops is None or hops > options.max_hops):
             return self._note_scope(f"it is more than {options.max_hops} hop(s) out", device)
+        if not in_fabric:
+            reach = options.expand_hops
+            if options.max_hops is not None:
+                reach = min(reach, options.max_hops)
+            if hops is None or hops > reach:
+                return self._note_scope(
+                    f"it is {reach} hop(s) past the seed, outside the fabric", device
+                )
+            if options.fabric_engine_only and not self._looks_fabric_engine(device):
+                return self._note_scope(
+                    "LLDP does not call it a Fabric Engine switch, and this run "
+                    "reads Fabric Engine only",
+                    device,
+                )
         if options.areas and device.area and device.area not in options.areas:
             return self._note_scope(f"it is in area {device.area}", device)
         if options.sites:
@@ -472,6 +528,20 @@ class Discovery:
             if site not in options.sites:
                 return self._note_scope(f"it is at site {site}", device)
         return True
+
+    def _looks_fabric_engine(self, device: Device) -> bool:
+        """Does what a neighbour said about this box sound like Fabric Engine?
+
+        Empty means "no idea", which is a yes: LLDP descriptions are optional
+        and a box that gave none is not a box to skip on a guess. The banner
+        settles it after the login, before any other command runs.
+        """
+        if not device.description:
+            return True
+        return any(
+            platform.key == FABRIC_ENGINE and platform.identifies(device.description)
+            for platform in self.platforms
+        )
 
     def _note_scope(self, why: str, device: Device) -> bool:
         """Remember a device the scope kept us out of. Always returns False."""

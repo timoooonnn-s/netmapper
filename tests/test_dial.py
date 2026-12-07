@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from netmapper import dial
 from netmapper.collect import DialFailed
 from netmapper.dial import SessionLayerMissing, Sessions, sessions
 
@@ -233,3 +234,25 @@ def test_there_is_no_writing_session_to_ask_for() -> None:
     """The guard is the layer's and cannot be widened from here (0017)."""
     with pytest.raises(SessionLayerMissing):
         sessions("reader", "s3cret", read_only=False)
+
+
+def test_an_old_ers_negotiation_failure_names_the_library_not_the_switch() -> None:
+    """Old ERS/BOSS only speaks SHA-1 key exchange, and paramiko 4 dropped it.
+
+    The session layer still appends those algorithms to paramiko's preference
+    lists - that is switch-migrator's trick, extracted with the rest of it -
+    but there is nothing left to append on a modern install, so the failure
+    comes back as an unreadable negotiation error. This turns it into the one
+    sentence that fixes it (0030).
+    """
+    failure = Exception("10.0.0.9: Incompatible ssh peer (no acceptable kex algorithm)")
+    hint = dial._legacy_hint(failure)
+    if dial._paramiko_lost_legacy():
+        assert "paramiko>=3.4,<4" in hint
+    else:
+        assert hint == ""
+
+
+def test_an_ordinary_login_failure_gets_no_such_hint() -> None:
+    """A wrong password is not an algorithm problem, and must not read like one."""
+    assert dial._legacy_hint(Exception("10.0.0.9: authentication failed")) == ""

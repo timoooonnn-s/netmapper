@@ -144,7 +144,7 @@ class Sessions:
         except layer.AuthenticationFailed as exc:
             raise DialFailed(host, _reason(exc, host), refused=True) from exc
         except layer.ConnectionFailed as exc:
-            raise DialFailed(host, _reason(exc, host)) from exc
+            raise DialFailed(host, _reason(exc, host) + _legacy_hint(exc)) from exc
         return runner
 
     def _platform(self, device_type: str) -> Any:
@@ -158,6 +158,49 @@ class Sessions:
             f"no session profile for {device_type!r}; the session layer knows "
             f"{', '.join(sorted(p.value for p in layer.PROFILES))}"
         )
+
+
+# What an SSH negotiation failure looks like when the far end is old gear. The
+# session layer already appends the SHA-1 kex, the CBC ciphers and the ssh-rsa
+# host keys old ERS/BOSS needs to paramiko's preference lists - but paramiko
+# itself removed most of them in 4.0, so on a modern install there is nothing
+# to fall back to and the failure is a negotiation error nobody can read (0030).
+_NEGOTIATION = (
+    "no matching key exchange",
+    "no matching host key",
+    "no matching cipher",
+    "incompatible ssh peer",
+    "incompatible version",
+)
+
+
+def _legacy_hint(exc: Exception) -> str:
+    """One clause added to a negotiation failure, naming the actual cause.
+
+    Only when the installed paramiko has lost the algorithms, so a host that
+    could in principle negotiate is never blamed on the library.
+    """
+    text = str(exc).lower()
+    if not any(word in text for word in _NEGOTIATION):
+        return ""
+    if not _paramiko_lost_legacy():
+        return ""
+    return (
+        " - this looks like gear that only speaks SHA-1 key exchange, and the "
+        "installed paramiko no longer implements it: a host that must reach old "
+        "ERS/BOSS needs 'paramiko>=3.4,<4'"
+    )
+
+
+def _paramiko_lost_legacy() -> bool:
+    """Has this paramiko dropped what old gear needs? Measured, not assumed."""
+    try:
+        from paramiko.transport import Transport  # noqa: PLC0415 - optional, like the layer
+    except ImportError:
+        return False
+    # These two tables are what paramiko's own legacy helpers read as well.
+    known = {**Transport._kex_info, **Transport._key_info}
+    return "diffie-hellman-group14-sha1" not in known or "ssh-rsa" not in known
 
 
 def _reason(exc: Exception, host: str = "") -> str:

@@ -7,6 +7,7 @@ switch asked does not have the device, it has a pointer to the switch that does.
 
 from __future__ import annotations
 
+import socket
 from collections.abc import Callable
 
 import pytest
@@ -82,7 +83,40 @@ def test_a_reference_that_is_neither_is_refused(plan: Plan, lab: Estate) -> None
     answer = Locator(plan=plan, dialler=lab, resolve_names=False).find("not-a-thing")
     assert not answer.found
     assert not lab.dialled
-    assert "is not a MAC or an address" in answer.notes[0]
+    assert "--no-dns means it stays one" in answer.notes[0]
+    assert "is not a MAC or an address" in answer.notes[1]
+
+
+def test_a_host_name_is_resolved_through_dns_and_the_answer_says_so(
+    plan: Plan, lab: Estate, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What people actually have is a name: a ticket says "pc-4711 cannot print".
+
+    The resolver is the system's, which is the same one that turns a switch
+    name into a session - netmapper itself asks nothing of the network beyond
+    the devices (0029). Stubbed here, because a test must not depend on the
+    DNS of whoever is running it.
+    """
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda *args, **kwargs: [(2, 1, 6, "", ("10.99.0.77", 0))]
+    )
+    answer = Locator(plan=plan, dialler=lab).find("pc-4711.corp.example")
+    assert answer.ip_address == "10.99.0.77"
+    assert any("resolved to 10.99.0.77 (DNS)" in note for note in answer.notes)
+    assert lab.dialled  # it went on to ask the switches about that address
+
+
+def test_a_name_dns_does_not_know_says_that_plainly(
+    plan: Plan, lab: Estate, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: object, **kwargs: object) -> list[object]:
+        raise OSError("Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    answer = Locator(plan=plan, dialler=lab).find("pc-4711.corp.example")
+    assert not answer.found
+    assert not lab.dialled
+    assert "DNS has no IPv4 address for pc-4711.corp.example" in answer.notes[0]
 
 
 def test_the_device_to_start_from_can_be_named(plan: Plan, lab: Estate) -> None:

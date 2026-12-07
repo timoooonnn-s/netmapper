@@ -39,7 +39,9 @@ PASSWORD_ENV = "NETMAPPER_PASSWORD"
 
 # Keys a file may set. Anything else is a typo, and a typo in a config file that
 # is silently ignored is a setting somebody thinks is in force.
-FILE_KEYS = frozenset({"seed", "plans", "workers", "pace", "max_sessions", "oui_file", "site"})
+FILE_KEYS = frozenset(
+    {"seed", "plans", "workers", "pace", "max_sessions", "expand_hops", "oui_file", "site"}
+)
 FORBIDDEN_KEYS = frozenset({"password", "pass", "secret", "credentials"})
 
 
@@ -83,7 +85,8 @@ class Config:
     plans: Path = Path("plans")
     workers: int = 4
     pace: float = 0.0
-    max_sessions: int = 500
+    max_sessions: int = 200
+    expand_hops: int = 2
     oui_file: str | None = None
     sites: SiteRules = field(default_factory=SiteRules)
     source: Path | None = None  # which file this came from, for `netmapper runs`
@@ -96,12 +99,16 @@ class Config:
         areas: Sequence[str] = (),
         only_sites: Sequence[str] = (),
         keep_routes: bool = False,
+        expand_hops: int | None = None,
+        fabric_engine_only: bool = False,
     ) -> Options:
         """The discovery options for one run: the file's settings plus its scope."""
         return Options(
             workers=max(1, self.workers),
             pace=max(0.0, self.pace),
             max_sessions=max(1, self.max_sessions),
+            expand_hops=max(0, self.expand_hops if expand_hops is None else expand_hops),
+            fabric_engine_only=fabric_engine_only,
             expand=expand,
             oui_file=self.oui_file,
             keep_routes=keep_routes,
@@ -162,7 +169,8 @@ def _from_raw(raw: dict[str, Any], path: Path) -> Config:
         plans=Path(_text(raw, "plans", path) or "plans"),
         workers=_whole(raw, "workers", path, 4),
         pace=_number(raw, "pace", path, 0.0),
-        max_sessions=_whole(raw, "max_sessions", path, 500),
+        max_sessions=_whole(raw, "max_sessions", path, 200),
+        expand_hops=_whole(raw, "expand_hops", path, 2),
         oui_file=_text(raw, "oui_file", path) or None,
         sites=_sites(raw.get("site", []), path),
         source=path,

@@ -127,16 +127,19 @@ class Locator:
             answer.ip_address = reference
             return
         if not self.resolve_names:
+            answer.notes.append(f"{reference} is a name, and --no-dns means it stays one")
             return
-        # DNS, because a host name is what people actually have. It is the same
-        # resolver that turns a switch name into a session, and it is the only
-        # lookup netmapper makes outside the devices themselves.
+        # DNS, because a host name is what people actually have - a ticket says
+        # "pc-4711 cannot print", not a MAC. It is the same resolver that turns
+        # a switch name into a session, and it is the only lookup netmapper
+        # makes outside the devices themselves (0007, 0029).
         try:
             address = socket.getaddrinfo(reference, None, socket.AF_INET)[0][4][0]
         except (OSError, IndexError):
+            answer.notes.append(f"DNS has no IPv4 address for {reference}")
             return
         answer.ip_address = str(address)
-        answer.notes.append(f"{reference} resolved to {answer.ip_address}")
+        answer.notes.append(f"{reference} resolved to {answer.ip_address} (DNS)")
 
     # --------------------------------------------------------- who to ask first
 

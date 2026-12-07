@@ -15,7 +15,8 @@ import pytest
 from conftest import Estate
 
 from netmapper.collect import Discovery, Options, _is_network_gear
-from netmapper.model import Link, Plan, Source, Status
+from netmapper.model import Device, Link, Plan, Source, Status
+from netmapper.platforms.base import Collected
 
 FE01, FE02, FE03, FE04 = (
     "0c52.cf92.0084",
@@ -249,6 +250,78 @@ def test_a_hop_limit_keeps_devices_on_the_plan_and_off_the_dialling_list(
     assert len(plan.devices) == 4  # the roster is one login, scope or no scope
     assert plan.devices[FE02].status is not Status.READ
     assert any("more than 0 hop(s) out" in title for title in _scope_findings(plan))
+
+
+def test_the_default_bounds_are_modest(lab: Estate) -> None:
+    """The two numbers that decide how long a free run can take (0028).
+
+    An estate is 150+ nodes (0012), so the session cap leaves room for one that
+    grew and not for a crawl that got loose; and the LLDP walk past the seed is
+    the unmeasured part, so it stops close by.
+    """
+    options = Options()
+    assert options.max_sessions == 200
+    assert options.expand_hops == 2
+
+
+def test_the_fabric_is_never_cut_by_the_expansion_limit(lab: Estate) -> None:
+    """One login names every member (0006), so reading them all is bounded.
+
+    `expand_hops` exists to stop a walk into the rest of the network. Letting it
+    cut the fabric would make a plan of the thing netmapper is for depend on
+    where you happened to start.
+    """
+    plan = discover(lab, expand_hops=0)
+    assert sorted(lab.dialled) == sorted(LAB)
+    assert len(plan.read_devices()) == 4
+
+
+def test_fabric_engine_only_leaves_another_platform_after_the_banner(lab: Estate) -> None:
+    """It logs in, reads `show sys-info`, and stops there - no other command.
+
+    The lab is all Fabric Engine, so the test swaps in a platform that claims
+    everything: what it proves is that a box the mode does not want is left
+    before it is read, is still on the plan, and says why.
+    """
+    plan = Discovery(
+        lab,
+        platforms=[_ClaimsEverything()],
+        options=Options(fabric_engine_only=True),
+    ).run(SEED)
+    assert lab.dialled == [SEED]  # the roster never arrived, so nothing followed
+    assert plan.read_devices() == []
+    assert plan.devices[SEED].status is Status.SEEN  # not failed: we chose to stop
+    assert any("reads Fabric Engine only" in title for title in _scope_findings(plan))
+
+
+def test_fabric_engine_only_does_not_dial_what_lldp_already_named(lab: Estate) -> None:
+    """A description is a free answer, so the mode uses it before the login.
+
+    An empty description is not an answer and never a reason to skip: the
+    banner settles those, one command in.
+    """
+    discovery = Discovery(lab, options=Options(fabric_engine_only=True))
+    engine = Device(id="a", description="5520-24T-FabricEngine (9.4.0.0)")
+    junos = Device(id="b", description="Juniper Networks, Inc. ex4300-48t, JUNOS 20.4R3")
+    quiet = Device(id="c")
+    assert discovery._looks_fabric_engine(engine) is True
+    assert discovery._looks_fabric_engine(junos) is False
+    assert discovery._looks_fabric_engine(quiet) is True
+
+
+class _ClaimsEverything:
+    """A platform that recognises any banner, to stand in for a foreign box."""
+
+    key = "something-else"
+    netmiko_device_type = "generic"
+
+    def identifies(self, banner: str) -> bool:
+        return True
+
+    def collect(
+        self, runner: object, device: Device, *, deep: bool, keep_routes: bool = False
+    ) -> Collected:  # pragma: no cover - the mode stops before this
+        raise AssertionError("fabric-engine-only must not read a foreign platform")
 
 
 def test_only_the_named_sites_are_read(lab: Estate) -> None:

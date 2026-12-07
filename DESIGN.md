@@ -192,7 +192,7 @@ netmapper/
 │   ├── oui.py                  # offline vendor lookup
 │   ├── anonymize.py
 │   └── render/                 # html.py, drawio.py, svg.py, term.py
-├── tools/make-bundle.py        # the one-file zipapp for a jump host
+├── tools/make-bundle.py        # the one-file zipapp, and its mailable form
 ├── docs/decisions/
 └── tests/                      # replayed captures, a plan built by hand, and a 168-node estate
 ```

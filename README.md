@@ -43,12 +43,29 @@ python3 tools/make-bundle.py          # -> dist/netmapper-<version>.pyz
 python3 netmapper.pyz plan gx-11-s72-p1
 ```
 
-The bundle carries netmapper and fabric-weft, parsers and session layer both.
-It does not carry
-netmiko and paramiko, which are compiled and have to match the host's Python;
-the jump host supplies those. Everything that needs no network - `show`,
-`drift`, reading a stored run - works from the bundle alone. It needs Python
-3.11 or newer and says so plainly on an older one.
+The bundle carries netmapper and fabric-weft, parsers and session layer both. It
+does not carry netmiko and paramiko, which are compiled and have to match the
+host's Python; the jump host supplies those. Everything that needs no network -
+`show`, `drift`, reading a stored run - works from the bundle alone. It needs
+Python 3.11 or newer and says so plainly on an older one.
+
+Onto a host you can only reach by mail - a `.pyz` is a zip, and a zip is what a
+gateway strips:
+
+```
+python3 tools/make-bundle.py --mail   # -> dist/netmapper-bundle-<version>.py
+```
+
+That is the same bundle as plain ASCII, with a SHA-256 inside it. On the far
+side `python3 netmapper-bundle-<version>.py` checks the checksum, writes
+`netmapper.pyz` next to itself and tells you the next command; `--list` shows
+what is in it without writing anything, and a file a mail client reflowed is
+refused rather than half-installed. The idea is TRuffle's, which solved this
+first.
+
+Both forms are built from the contents and nothing else - no build time, no
+host name - so two people building from one commit get the same bytes, and "is
+this the one we tested?" is a question `cmp` can answer.
 
 ## Using it
 

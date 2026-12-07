@@ -8,8 +8,11 @@ question `cmp` can answer.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import types
@@ -104,3 +107,94 @@ def test_python_dash_m_netmapper_works_from_a_checkout() -> None:
     )
     assert done.returncode == 0
     assert done.stdout.startswith("netmapper ")
+
+
+# ------------------------------------------------------------ the mailable form
+
+
+@pytest.fixture(scope="module")
+def letter(built: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The self-extracting `.py`, built from the same zipapp the other tests use."""
+    out = tmp_path_factory.mktemp("mail") / "netmapper-bundle-test.py"
+    assert _builder().write_mailable(built, out, force=False) == 0
+    return out
+
+
+def test_the_mailable_bundle_is_plain_ascii(letter: Path) -> None:
+    """The whole point: a zip is what a mail gateway strips, and text is not."""
+    raw = letter.read_bytes()
+    assert raw.decode("ascii")  # raises if anything in it is not ASCII
+    assert raw.startswith(b"#!/usr/bin/env python3\n")
+    assert b"\r" not in raw
+
+
+def test_the_mailable_bundle_carries_the_zipapp_unchanged(letter: Path, built: Path) -> None:
+    """Two deliveries of one artifact, or the checksum means nothing."""
+    payload = letter.read_text().split('PAYLOAD = """')[1].split('"""')[0]
+    assert base64.b64decode("".join(payload.split())) == built.read_bytes()
+    recorded = re.search(r'^SHA256 = "([0-9a-f]+)"', letter.read_text(), re.MULTILINE)
+    assert recorded is not None
+    assert recorded.group(1) == hashlib.sha256(built.read_bytes()).hexdigest()
+
+
+def test_the_extractor_writes_the_bundle_and_says_what_is_next(
+    letter: Path, built: Path, tmp_path: Path
+) -> None:
+    """End to end, the way the far side runs it: unpack, then it is the zipapp."""
+    done = subprocess.run(
+        [sys.executable, str(letter), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "netmapper.pyz").read_bytes() == built.read_bytes()
+    assert "plan <seed>" in done.stdout
+
+
+def test_extracting_twice_changes_nothing(letter: Path, tmp_path: Path) -> None:
+    for _ in range(2):
+        done = subprocess.run(
+            [sys.executable, str(letter), str(tmp_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == 0
+    assert "unchanged" in done.stdout
+
+
+def test_a_mangled_bundle_is_refused_rather_than_written(letter: Path, tmp_path: Path) -> None:
+    """A mail client that reflowed the text must not produce a half-right tool."""
+    text = letter.read_text()
+    at = text.index('PAYLOAD = """') + 400
+    damaged = tmp_path / "damaged.py"
+    damaged.write_text(text[:at] + ("A" if text[at] != "A" else "B") + text[at + 1 :])
+
+    done = subprocess.run(
+        [sys.executable, str(damaged), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode != 0
+    assert "damaged" in done.stderr
+    assert not (tmp_path / "netmapper.pyz").exists()
+
+
+def test_two_different_builds_may_not_share_one_name(letter: Path, tmp_path: Path) -> None:
+    """A version in the file name is only a promise if building cannot break it."""
+    builder = _builder()
+    other = tmp_path / "other.pyz"
+    other.write_bytes(b"not the same bundle at all")
+    assert builder.write_mailable(other, letter, force=False) == 1
+    assert builder.write_mailable(other, letter, force=True) == 0
+
+
+def test_the_mailable_bundle_is_the_same_bytes_every_time(built: Path, tmp_path: Path) -> None:
+    """No build time in it, so `cmp` answers "is this the one we tested?" (0019)."""
+    builder = _builder()
+    first, second = tmp_path / "a.py", tmp_path / "b.py"
+    builder.write_mailable(built, first, force=False)
+    builder.write_mailable(built, second, force=False)
+    assert first.read_text() == second.read_text().replace("b.py", "a.py")

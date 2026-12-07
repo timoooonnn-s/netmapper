@@ -9,7 +9,7 @@ Ordered by how much is riding on them.
 
 ---
 
-## 1. The session layer moved to fabric-weft. PR #3 needs merging.
+## 1. The session layer is on fabric-weft's `main`, locally. It needs pushing.
 
 **Settled, and not by me.** `show-session` is gone - checkout, git history and
 all - and its replacement is better: the session layer now lives in fabric-weft
@@ -29,18 +29,31 @@ a real TCP attempt, `DialFailed` with a one-line reason, and the same from the
 zipapp. I did not rebuild `show-session`: two copies of one layer is the thing
 0017 exists to prevent.
 
+**Where it is now.** You said to put it in the repository, so it is: merged
+into `main` in `../fabric-engine-parser` with a merge commit that says what
+landed and why, 1405 tests, ruff and mypy clean on `main` afterwards, and
+netmapper's own 287 still passing against it. `main` is **three commits ahead
+of `origin/main` and nothing is pushed**.
+
 **What I need from you.**
 
-- **Merge [PR #3](https://github.com/timoooonnn-s/fabric-engine-parser/pull/3)
-  on fabric-engine-parser.** Until it does, `fabric_weft.session` exists only on
-  the `session-layer` branch. Anyone on `main` gets a netmapper that parses and
-  renders perfectly and cannot dial anything - with one sentence saying so,
-  which is the designed failure, but still a failure.
+- **The push, and where to.** This checkout has one remote, your GitHub
+  (`origin` and `fabric-engine-parser`, same URL), and the company GitLab you
+  named is not configured here - I have no URL for it and would not add a
+  remote or push to a company server on my own. Say the word and I will push
+  `main` to GitHub, which also closes
+  [PR #3](https://github.com/timoooonnn-s/fabric-engine-parser/pull/3); give me
+  the GitLab URL and I will add the remote, but the push there, with whatever
+  it needs in the way of VPN and credentials, is yours.
+- **Which repository is canonical.** If GitLab is the real fabric-weft and
+  GitHub is a mirror, that is worth a line in fabric-weft's README, because the
+  next person to extract something into it will push it to whichever one they
+  found first.
 - **Who migrates switch-migrator, pre-migration-checker and TRuffle onto it?**
   That is the point of the exercise and the only way the estate ends up with
   one copy rather than four. You said switch-migrator is yours. The other two
   are still unassigned, and fabric-weft's 0028 wants them one at a time with a
-  pull request each.
+  pull request each. They can start now: the layer is on `main`.
 
 ## 2. Is per-site output still what you want, now that you can see one?
 

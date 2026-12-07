@@ -113,7 +113,17 @@ fills in a `Device` and returns `Claim`s about what it can see; it resolves
 nothing - turning claims into links is `collect`'s job once every device has
 been read. A command it cannot run goes on `device.problems` and the rest
 carries on. **Parsing belongs to fabric-weft**, not here: netmapper maps
-records onto the model and nothing else.
+records onto the model and nothing else. Note that `fabric_weft.parse(command,
+text)` dispatches on command text alone, and `show sys-info`, `show mlt`,
+`show lldp neighbor` and `show interfaces` exist on more than one family with
+completely different output - so the non-Fabric-Engine parsers are exported by
+name and called directly, which is what netmapper has always done anyway.
+
+Register it in `platforms.PLATFORMS` **in confidence order**: that is the order
+`identify` tries, and it is also the order of how much the captures justify.
+Write down in a decision record what evidence stands behind it, in the terms
+0031 uses - a real capture, a work capture, or vendor documentation - because a
+reader of a plan needs to know which.
 
 **A renderer** takes the plan and the geometry from `layout.arrange` and adds no
 positions of its own. All of them must agree on the geometry, because the

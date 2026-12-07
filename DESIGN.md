@@ -142,9 +142,20 @@ No Mermaid (unreadable past ~30 nodes), no GraphML, no DOT, no Visio, no Excel.
 | | |
 |---|---|
 | **Fabric Engine / VOSS** | Full. The flagship. Via fabric-weft. |
-| **BOSS / ERS** | Secondary. Once its parsers are in fabric-weft. |
-| **Juniper Junos** | If captures arrive: identity, interfaces, LLDP, routes per VRF. |
+| **BOSS / ERS** | Read: identity, ports, MLTs, LLDP, the IST partner. Real work captures (0031). |
+| **Juniper Junos** | Read: identity, ports, addresses, LLDP. Vendor documentation only, labelled as such (0031). No `show route`: a plain routing table on an SRX is tens of thousands of prefixes and the samples to write a parser from are not there. |
 | anything else | A marked node: what was seen, by whom, vendor from its MAC. |
+
+The three are registered in confidence order, which is also the order
+`identify` tries them in. What a platform cannot know it leaves empty: an ERS
+has no nickname, no I-SIDs and no VRFs, and a plan that draws those blank on an
+ERS is right.
+
+**Reaching a non-Fabric-Engine box is not solved yet.** Every session opens with
+the Fabric Engine profile and probes `show sys-info`, so a Junos box is still
+recognised only through a neighbour's LLDP. Fixing it means dialling the profile
+LLDP already suggests, or trying profiles in order - a retry against 150 devices
+under a person's own credentials (0021), and a decision rather than a patch.
 
 EXOS, FortiGate and Check Point are not supported. (0011)
 
@@ -197,7 +208,7 @@ netmapper/
 │   ├── dial.py                 # the adapter onto fabric_weft.session; ICMP here (0024)
 │   ├── model.py                # devices, links, evidence, findings
 │   ├── collect.py              # the four stages of section 3
-│   ├── platforms/              # base.py, fabric_engine.py (boss, junos: 0011)
+│   ├── platforms/              # base.py, fabric_engine.py, boss.py, junos.py
 │   ├── graph.py                # components, articulation points, bridges
 │   ├── site.py                 # grouping by name prefix and SPB area
 │   ├── layout.py               # tiered placement, deterministic, wrapped and fanned at scale

@@ -275,6 +275,95 @@ devices it is about, the evidence, and what to do.
 
 ---
 
+## Platforms
+
+Three families are read, and they are **not** equally well evidenced. The
+difference matters when you act on a plan, so it is written here rather than
+left to be inferred (decision 0031).
+
+| Platform | Evidence behind it | How far to trust a finding |
+|---|---|---|
+| Fabric Engine / VOSS | real production and lab captures: twenty-five fixture folders, a four-node lab with adjacencies, SMLT, I-SIDs and a VRF | **Yes.** This is the family the tool is for |
+| BOSS / ERS | real work captures of five commands on production switches, by way of switch-migrator | **Yes, for what it reads.** What is on the plan came off a switch; the gaps are listed below |
+| Junos | vendor documentation only. No Junos box in this estate has been read through this code | **Read it, do not act on it.** The mapping is tested; whether it matches your SRXes is unknown |
+
+They recognise themselves in words that do not overlap: `voss` / `vsp` /
+`fabric engine`, `ethernet routing switch`, `junos` / `juniper`. The long
+phrase for ERS is deliberate - `ers` matches the middle of `VERSION`, and a
+Juniper EX calls itself an `Ethernet Switch` in its own LLDP description.
+
+**What a platform cannot know, it leaves empty.** An ERS has no SPB system id,
+nickname, area, I-SID, service, VRF or serial number, and a plan that draws
+those blank on an ERS is correct rather than incomplete. The same is true of
+`bundles` on a Junos node: a bundle on the plan is an MLT *number*, a Junos
+aggregate is a *name*, and inventing ids to fill a column is worse than an
+empty column.
+
+### BOSS / ERS
+
+Five commands: `show sys-info`, `show interfaces`, `show mlt`,
+`show lldp neighbor`, `show ist`. You get the name, model, release and uptime;
+every front port with its admin and operational state, speed and MLT; every MLT
+with its name and members; the LLDP neighbours; and the SMLT partner, recorded
+the same way a vIST pairing is, because it is the same relationship over a
+different transport.
+
+Three commands are deliberately **not** run:
+
+- **`show running-config`** is the only place BOSS prints the operator's port
+  names - and it prints RADIUS keys and SNMP communities in the clear. These
+  artifacts get mailed. Port descriptions stay empty; the keys stay on the
+  switch.
+- **`show mac-address-table`** is the volatile table `find` reads live.
+- **`show vlan`** has nothing on the plan to attach to: the service layer is
+  I-SIDs.
+
+An ERS bundle's SMLT flag and LACP state read as **unknown, not no**: the
+commands that would say have no capture behind them anywhere.
+
+### Junos
+
+Three commands: `show version`, `show interfaces terse`, `show lldp neighbors`.
+You get the host name, model and release; the front ports and their state;
+every IP address the box holds, which is what lets another node's next hop
+resolve to it; and the LLDP neighbours.
+
+- Only real sockets become ports - `ge-0/0/0`, a channel like `t1-0/1/0:0`, a
+  management `fxp0` or `em0`. The kernel's `dsc`, `gre`, `irb`, `lsi`, `vtep`,
+  `lo0`, `st0` and the per-unit rows are configuration on a port, or no port.
+- Loopback, unspecified and non-IP addresses are refused, as are the reserved
+  `lo0.16384` / `lo0.16385` units: Junos's own internal addresses there include
+  `10.0.0.1`, which is a plausible address of something else in a real network.
+- A neighbour Junos reports on `xe-3/0/4.0` is recorded on `xe-3/0/4`.
+- The role comes from the model string: `srx*` and `mx*` are routers, `ex*` is
+  an access switch, **anything else is unknown** - there is sample output for
+  those three and a role guessed from a product letter is a guess on the plan.
+- **`show route` is not run.** A plain routing table on an SRX carrying a BGP
+  feed is tens of thousands of prefixes, and the documented samples are almost
+  all MPLS and single-prefix variants - a routing parser written from that would
+  be the least trustworthy code in the tool sitting on the largest output. A
+  Junos node contributes nothing to the routing layer; its links still come from
+  both ends' LLDP.
+
+### The gap to know about
+
+**A non-Fabric-Engine device is still dialled with the Fabric Engine profile.**
+A session opens before the platform is known, and it opens as VOSS: the
+`extreme_vsp` driver, `terminal more disable`, `enable` first. On an ERS that
+misses the `Ctrl-Y` ritual BOSS wants; on a Junos box the paging command and
+`enable` are both wrong and `show sys-info` is not a command at all. So in
+practice such a device is recognised through a neighbour's LLDP description, and
+lands on the plan unread with its reason.
+
+The two platforms are correct about output they are given. The path that gives
+it to them is not theirs, and closing it - dialling the profile LLDP suggests,
+or trying profiles in order - is a retry loop against 150 devices under one
+person's credentials, which is a decision to make on purpose.
+
+`--fabric-engine-only` skips both platforms by design: that is what it is for.
+
+---
+
 ## The bundle
 
 One file, no install, for a host you cannot pip into.

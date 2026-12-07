@@ -103,14 +103,18 @@ reason beside it: a plan with holes in it beats no plan.
 
 ## Platforms
 
-| | |
-|---|---|
-| Fabric Engine / VOSS | full - the flagship |
-| anything else | a marked node: what was seen, by whom, and the vendor from its MAC (offline) |
+| Platform | What it reads | How far to trust it |
+|---|---|---|
+| Fabric Engine / VOSS | everything: fabric, services, routing, bundles | **the family the tool is for** |
+| BOSS / ERS | identity, ports, MLTs, LLDP, the IST partner | **what it reads, it read off a switch** - from real production captures |
+| Juniper Junos | identity, ports, addresses, LLDP | **read it, do not act on it** - mapped from vendor documentation, never yet run against a real box |
+| anything else | a marked node: what was seen, by whom, and the vendor from its MAC (offline) | - |
 
-BOSS/ERS and Junos are designed for and not written: they wait on parsers in
-fabric-weft and on real captures to write them against. Nothing here maps
-command output that nobody has seen (decision 0010).
+An ERS has no SPB nickname, no I-SIDs and no VRFs, and a plan that shows those
+blank on an ERS is correct, not incomplete. Nothing in here maps command output
+that nobody has seen; where the evidence is documentation rather than a capture,
+it says so - on the plan, in the module, and in the run's own warnings
+(decisions 0010, 0031).
 
 ## The rest of the documentation
 

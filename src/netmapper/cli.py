@@ -75,6 +75,7 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
         max_hops=args.depth,
         areas=args.area,
         only_sites=args.site,
+        keep_routes=args.with_routes,
     )
     if args.workers:
         options = replace(options, workers=args.workers)
@@ -92,6 +93,12 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
         host=socket.gethostname(),
         tool_version=TOOL_VERSION,
     )
+    if args.with_routes:
+        print(
+            "keeping every prefix: no extra commands, but the snapshot will be "
+            "much larger than usual - see README, 'the verbose snapshot'",
+            file=sys.stderr,
+        )
     print(f"reading {seed} ...", file=sys.stderr)
     plan = Discovery(live, options=options).run(seed, run)
 
@@ -105,10 +112,27 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
 
     print(term.summary(plan, placement))
     print()
-    print(f"snapshot  {directory / 'run.json'}")
+    snapshot = directory / "run.json"
+    print(f"snapshot  {snapshot}{_size(snapshot)}")
     for path in written:
         print(f"written   {path}")
     return 1 if any(f.severity == "critical" for f in plan.findings) else 0
+
+
+def _size(path: Path) -> str:
+    """`  (12.4 MB)`, for a file big enough that somebody should know.
+
+    Printed because `--with-routes` can turn a plan somebody mails into one
+    they cannot (0019, 0027), and a number next to the path is how that stops
+    being a surprise.
+    """
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return ""
+    if size < 2_000_000:
+        return ""
+    return f"  ({size / 1_000_000:.1f} MB)"
 
 
 def _find(args: argparse.Namespace, dialler: Dialler | None) -> int:
@@ -329,6 +353,11 @@ def _parser() -> argparse.ArgumentParser:
         "--anonymize",
         action="store_true",
         help="render pseudonyms: no host names, addresses or serials (decision 0019)",
+    )
+    plan.add_argument(
+        "--with-routes",
+        action="store_true",
+        help="keep every VRF's prefixes in the snapshot - a much larger file (decision 0027)",
     )
     plan.add_argument("--depth", type=int, metavar="N", help="read no further than N hops out")
     plan.add_argument(

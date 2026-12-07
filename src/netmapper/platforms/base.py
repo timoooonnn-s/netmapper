@@ -99,8 +99,14 @@ class Platform(Protocol):
         """True when this platform recognises itself in a `show sys-info` reply."""
         ...
 
-    def collect(self, runner: Runner, device: Device, *, deep: bool) -> Collected:
+    def collect(
+        self, runner: Runner, device: Device, *, deep: bool, keep_routes: bool = False
+    ) -> Collected:
         """Read one device. `deep` asks for the fabric-wide tables as well.
+
+        `keep_routes` asks for every prefix to be kept rather than summarised
+        (0027). It changes what is stored, never what is run: the commands and
+        the time they take are the same.
 
         Must not raise for a command the device refused: a platform records the
         problem on the device and carries on, because a plan with one missing

@@ -95,6 +95,7 @@ class Config:
         max_hops: int | None = None,
         areas: Sequence[str] = (),
         only_sites: Sequence[str] = (),
+        keep_routes: bool = False,
     ) -> Options:
         """The discovery options for one run: the file's settings plus its scope."""
         return Options(
@@ -103,6 +104,7 @@ class Config:
             max_sessions=max(1, self.max_sessions),
             expand=expand,
             oui_file=self.oui_file,
+            keep_routes=keep_routes,
             max_hops=max_hops,
             areas=tuple(areas),
             sites=tuple(only_sites),

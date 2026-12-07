@@ -20,6 +20,7 @@ from netmapper.model import (
     Device,
     Link,
     Plan,
+    Route,
     RunInfo,
     Service,
     Source,
@@ -120,6 +121,25 @@ def test_prefixes_and_a_default_route() -> None:
     change = compare(before, after).of_kind("routing")[0]
     assert "3 prefixes, was 2" in change.title
     assert change.detail == "it now has a default route"
+
+
+def test_kept_routes_name_the_prefixes_that_came_and_went() -> None:
+    before = plan_of(switch("a", vrfs=[_vrf("10.1.0.0/24", "10.2.0.0/24")]))
+    after = plan_of(switch("a", vrfs=[_vrf("10.1.0.0/24", "10.3.0.0/24")]))
+    change = compare(before, after).of_kind("routing")[0]
+    assert change.detail == "new: 10.3.0.0/24; gone: 10.2.0.0/24"
+
+
+def test_a_vrf_whose_count_held_while_its_prefixes_changed_is_still_a_change() -> None:
+    """Invisible to a summary run, which is the point of keeping the routes (0027)."""
+    before = plan_of(switch("a", vrfs=[_vrf("10.1.0.0/24")]))
+    after = plan_of(switch("a", vrfs=[_vrf("10.9.0.0/24")]))
+    assert compare(before, after).of_kind("routing")[0].title.endswith("1 prefixes, was 1")
+
+
+def _vrf(*prefixes: str) -> Vrf:
+    routes = [Route(prefix=prefix, via=("b",)) for prefix in prefixes]
+    return Vrf(name="blue", prefix_count=len(routes), routes=routes)
 
 
 def test_an_isid_that_appeared() -> None:

@@ -168,11 +168,17 @@ The VRF rule is written and reads the per-VRF summary the snapshot already has -
 a count, a default-route flag, the next hops (0026). It says a VRF only one node
 carries, a VRF with routes and no next hop, a default route some peers have and
 others do not, and a peer whose table is empty or an order of magnitude short.
-It cannot say *which* prefix a peer is missing: that means keeping every prefix
-from every node, eight times the whole plan at estate size, and `rules.NOT_YET`
-is down to that one degree of detail. The GRT is left out of the comparisons - a
-core with a full table and an edge with a default route is a network, not a
-fault.
+The GRT is left out of the comparisons - a core with a full table and an edge
+with a default route is a network, not a fault.
+
+Naming the prefix a peer is missing needs the prefixes themselves, which is an
+order of magnitude more data than the whole rest of the plan. So it is a flag
+and not the default (0027): `--with-routes` keeps every prefix, runs no extra
+command, and turns a 1.2 MB snapshot into a 16 MB one at a thousand prefixes a
+VRF. With it, the rule names the prefixes a peer is missing and the ones it
+cannot forward, and `drift` names the prefixes a VRF gained and lost. The
+README has the measured table; the artifacts somebody reads are unchanged
+either way, because the routes live in `run.json` alone.
 
 ## 8. Layout
 

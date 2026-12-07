@@ -245,7 +245,7 @@ def _device_data(plan: Plan, device: Device) -> dict[str, Any]:
         "vrfs": [
             [
                 vrf.name,
-                f"{vrf.prefix_count} prefixes",
+                f"{vrf.prefix_count} prefix{'' if vrf.prefix_count == 1 else 'es'}",
                 "default route" if vrf.has_default_route else "",
             ]
             for vrf in device.vrfs

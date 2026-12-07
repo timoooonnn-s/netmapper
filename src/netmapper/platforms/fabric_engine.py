@@ -34,7 +34,7 @@ from typing import Any, TypeVar
 
 import fabric_weft as weft
 
-from ..model import Bundle, Device, Port, Role, Service, Source, Status, Vrf, normalize_mac
+from ..model import Bundle, Device, Port, Role, Route, Service, Source, Status, Vrf, normalize_mac
 from .base import Claim, Collected, FabricMember, Runner, collect_steps
 
 KEY = "fabric_engine"
@@ -109,7 +109,9 @@ class FabricEngine:
         lowered = banner.lower()
         return any(word in lowered for word in BANNER_WORDS)
 
-    def collect(self, runner: Runner, device: Device, *, deep: bool) -> Collected:
+    def collect(
+        self, runner: Runner, device: Device, *, deep: bool, keep_routes: bool = False
+    ) -> Collected:
         steps = (
             *IDENTITY_STEPS,
             *PORT_STEPS,
@@ -128,7 +130,7 @@ class FabricEngine:
         ports = self._ports(device, output)
         bundles = self._bundles(device, output)
         isids = _records(device, output, "isids", weft.parse_isids)
-        routes = self._routing(runner, device, output)
+        routes = self._routing(runner, device, output, keep_routes=keep_routes)
 
         device.ports = ports
         device.bundles = bundles
@@ -215,13 +217,22 @@ class FabricEngine:
     # ------------------------------------------------------------------- routing
 
     def _routing(
-        self, runner: Runner, device: Device, output: dict[str, str]
+        self,
+        runner: Runner,
+        device: Device,
+        output: dict[str, str],
+        *,
+        keep_routes: bool = False,
     ) -> dict[str, list[weft.IpRoute]]:
         """Routes per VRF, and `device.vrfs` summarised from them.
 
         The GRT comes from the bare `show ip route`; every other VRF costs one
-        more command, which is why the management router is skipped and why the
-        summary keeps counts and next hops rather than the routes themselves.
+        more command, which is why the management router is skipped. The
+        commands are the same either way - the whole table is read, used for the
+        summary and the next-hop claims, and then discarded unless this run was
+        asked to keep it (`keep_routes`, 0027). What that costs is in the README,
+        measured: it is the one flag that changes the size of an artifact by an
+        order of magnitude.
         """
         by_vrf: dict[str, list[weft.IpRoute]] = {}
         for route in _records(device, output, "routes", weft.parse_ip_routes):
@@ -245,7 +256,9 @@ class FabricEngine:
         for name in by_vrf:
             if name not in named:
                 named.append(name)
-        device.vrfs = [_vrf(name, by_vrf.get(name, [])) for name in sorted(named)]
+        device.vrfs = [
+            _vrf(name, by_vrf.get(name, []), keep_routes=keep_routes) for name in sorted(named)
+        ]
         return by_vrf
 
     # -------------------------------------------------------------------- claims
@@ -505,7 +518,7 @@ def _uptime(uptime: Any) -> str:
     return f"{days}d {hours:02d}h{minutes:02d}" if days else f"{hours:02d}h{minutes:02d}"
 
 
-def _vrf(name: str, routes: Sequence[weft.IpRoute]) -> Vrf:
+def _vrf(name: str, routes: Sequence[weft.IpRoute], *, keep_routes: bool = False) -> Vrf:
     prefixes = {route.prefix for route in routes if route.prefix}
     next_hops = {
         route.next_hop.strip()
@@ -518,7 +531,33 @@ def _vrf(name: str, routes: Sequence[weft.IpRoute]) -> Vrf:
         has_default_route=any(prefix.startswith("0.0.0.0") for prefix in prefixes),
         prefix_count=len(prefixes),
         next_hops=tuple(sorted(next_hops)),
+        routes=_routes(routes) if keep_routes else [],
     )
+
+
+def _routes(routes: Sequence[weft.IpRoute]) -> list[Route]:
+    """One `Route` per prefix, with every next hop the table gives for it.
+
+    A prefix with two equal-cost paths is two rows in `show ip route` and one
+    route here, because the question asked of this data is "can this node reach
+    it, and does its peer agree", not "how many paths".
+
+    Unlike the summary's `next_hops`, this keeps a local route's next hop as the
+    switch prints it - `10.10.10.0/24 ... 10.10.10.3 ... LOC`, the node's own
+    address. The summary drops those because a local hop attributes no link.
+    Here it is the opposite: if local routes came through with an empty `via`,
+    an empty `via` would mean either "this is mine" or "I cannot reach this",
+    and the one finding worth making out of per-prefix data needs those apart.
+    """
+    vias: dict[str, list[str]] = {}
+    for route in routes:
+        if not route.prefix:
+            continue
+        hop = route.next_hop.strip()
+        known = vias.setdefault(route.prefix, [])
+        if hop and hop not in NO_NEXT_HOP and hop not in known:
+            known.append(hop)
+    return [Route(prefix=prefix, via=tuple(sorted(vias[prefix]))) for prefix in sorted(vias)]
 
 
 def _service(isid: weft.Isid) -> Service:

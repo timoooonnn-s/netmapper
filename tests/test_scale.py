@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
 import pytest
 
@@ -28,14 +29,17 @@ from netmapper.model import (
     Plan,
     Port,
     Role,
+    Route,
     RunInfo,
     Source,
     Status,
     Vrf,
+    plan_from_jsonable,
     plan_to_jsonable,
 )
 from netmapper.render import drawio, html, svg, term
 from netmapper.site import Placement, place
+from netmapper.store import RunStore
 
 SITES = 12
 PER_SITE = 14
@@ -262,6 +266,50 @@ def test_the_page_is_still_one_file_at_estate_size(
     assert "https://" not in page.replace("http://www.w3.org/2000/svg", "")
     assert 'id="zoom-fit"' in page  # the plan is bigger than the pane at this size
     assert page.count('class="device"') == len(estate.devices)
+
+
+# The numbers the README promises for `--with-routes`, pinned here so a change
+# to the model cannot quietly make them wrong. 0027 is the decision; the README
+# table is what somebody reads before passing the flag.
+SUMMARY_BUDGET_MB = 1.5
+PER_ROUTE_BYTES = 60
+
+
+def test_the_summary_snapshot_stays_a_file_somebody_can_mail(estate: Plan, tmp_path: Path) -> None:
+    """0019's promise, as a number: 1.24 MB as written at estate size, 0.66 MB of it
+    data - the rest is the indenting that makes it readable."""
+    store = RunStore(tmp_path)
+    directory = store.save(estate)
+    size = (directory / "run.json").stat().st_size
+    assert size < SUMMARY_BUDGET_MB * 1_000_000
+    assert "\n  " in (directory / "run.json").read_text()  # indented, for reading
+
+
+def test_the_verbose_snapshot_costs_what_the_readme_says(estate: Plan, tmp_path: Path) -> None:
+    """One route is tens of bytes, and there is one per prefix per VRF per device.
+
+    Run at a hundred prefixes rather than the thousand the README tabulates,
+    because this has to stay a unit test; the cost is linear in the count and
+    the assertion is on the cost of one route, which is what scales.
+    """
+    store = RunStore(tmp_path)
+    summary = (store.save(estate) / "run.json").stat().st_size
+
+    verbose = plan_from_jsonable(plan_to_jsonable(estate))
+    verbose.run.run_id = "verbose"
+    kept = 0
+    for device in verbose.devices.values():
+        for vrf in device.vrfs:
+            vrf.routes = [
+                Route(prefix=f"10.{n // 254}.{n % 254}.0/24", via=("0000.0000.0084",))
+                for n in range(100)
+            ]
+            vrf.prefix_count = len(vrf.routes)
+            kept += len(vrf.routes)
+
+    text = (store.save(verbose) / "run.json").read_text()
+    assert text.count("\n") == 1  # compact: one line, because indenting it is 3x
+    assert (len(text) - summary) / kept < PER_ROUTE_BYTES
 
 
 def test_a_small_plan_is_not_dragged_into_a_grid(estate: Plan) -> None:

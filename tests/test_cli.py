@@ -10,6 +10,7 @@ only the CLI decides: which files get written, what the exit code says, and that
 from __future__ import annotations
 
 import importlib.util
+import json
 from collections.abc import Callable
 from pathlib import Path
 
@@ -73,6 +74,49 @@ def test_plan_writes_one_svg_per_layer_when_asked(lab: Estate, plans: Path) -> N
     run(["plan", SEED, "--svg"], plans, lab)
     keys = {p.stem.split("-all-")[1].split("-2")[0] for p in files(plans, "*.svg")}
     assert keys == {"physical", "fabric", "routing", "inventory"}
+
+
+def test_plan_keeps_the_routes_only_when_asked_and_writes_a_compact_file(
+    lab: Estate, plans: Path
+) -> None:
+    """The default snapshot is a summary; `--with-routes` is the verbose one (0027).
+
+    Both forms are checked here rather than in the platform tests, because what
+    the flag is for is the size of the file somebody ends up holding.
+    """
+    run(["plan", SEED], plans, lab)
+    summary = json.loads(files(plans, "run.json")[0].read_text())
+    kept = [vrf for device in summary["devices"] for vrf in device["vrfs"] if vrf["routes"]]
+    assert kept == []
+    assert "\n  " in files(plans, "run.json")[0].read_text()  # indented, for reading
+
+    run(["plan", SEED, "--with-routes"], plans, lab)
+    verbose = sorted(files(plans, "run.json"))[-1]
+    document = json.loads(verbose.read_text())
+    routes = {
+        route["prefix"]
+        for device in document["devices"]
+        for vrf in device["vrfs"]
+        for route in vrf["routes"]
+    }
+    assert "10.100.4.0/24" in routes  # the lab's L3 VSN, from the real capture
+    assert "\n  " not in verbose.read_text()  # compact: indenting it is 3x the bytes
+
+
+def test_a_kept_route_keeps_the_next_hop_the_switch_printed(lab: Estate, plans: Path) -> None:
+    """Including a local route's own address, which is what makes an empty `via` mean
+    one thing only - this node cannot forward it."""
+    run(["plan", SEED, "--with-routes"], plans, lab)
+    document = json.loads(files(plans, "run.json")[0].read_text())
+    grt = [
+        vrf
+        for device in document["devices"]
+        for vrf in device["vrfs"]
+        if vrf["name"] == "GlobalRouter" and vrf["routes"]
+    ]
+    local = [r for vrf in grt for r in vrf["routes"] if r["prefix"].startswith("10.10.10.")]
+    assert local
+    assert all(route["via"] for route in local)
 
 
 def test_plan_writes_a_set_per_site_only_when_asked(lab: Estate, plans: Path) -> None:

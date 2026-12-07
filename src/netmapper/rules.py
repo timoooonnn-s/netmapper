@@ -17,9 +17,8 @@ nodes bind to different I-SIDs, a service with one attachment point, and a VRF
 whose routes do not point where its peers' do. The I-SID ones read the
 per-device bindings the snapshot carries (0025); the VRF one reads the per-VRF
 summary, which is a count, a default-route flag and the next hops. That is
-enough to say two peers disagree and not enough to name the prefix one of them
-is missing - see `NOT_YET`, which is now about detail rather than about a rule
-nobody wrote.
+enough to say two peers disagree, and `--with-routes` (0027) keeps the prefixes
+themselves, which is what lets the same rule name the ones a peer is missing.
 
 A rule is a function from a plan to findings. Adding one is one line in `RULES`.
 """
@@ -47,18 +46,16 @@ INFO = "info"
 
 # Section 7 rules that need data the snapshot does not hold yet. Listed so the
 # gap is visible in the code rather than only in somebody's memory.
-NOT_YET = ("which prefixes a VRF's peers are missing, rather than that they differ",)
-"""What section 7 promises and the snapshot still cannot feed.
+NOT_YET: tuple[str, ...] = ()
+"""What section 7 promises and the snapshot cannot feed. Nothing, now.
 
-Every rule on section 7's list is written. What is left is one degree of
-detail: `vrf_peers_disagree` can say that two peers of a VRF do not agree, and
-cannot say which prefix is absent, because the snapshot keeps a count and the
-next hops rather than the table. Keeping the prefixes themselves is 5.9 MB
-against a 0.70 MB plan at the estate size of 0012 - eight times the artifact
-0019 says somebody mails to a colleague - so it is question 2 in QUESTIONS.md
-and not a decision a rule gets to make.
+Kept as an empty tuple rather than deleted, because it is where the next
+honest gap goes, and because an empty one is a claim worth being able to check:
+every finding section 7 lists is written. Two of them need a run that kept its
+routes (0027) to name prefixes rather than count them, which is a flag and not
+a gap.
 
-"An adjacency up with no I-SID on the link" is not here, and will not be in
+"An adjacency up with no I-SID on the link" was never here and will not be in
 this shape: on SPB an I-SID is bound at the edge and rides the whole fabric, so
 no link carries a particular service and nothing a switch reports says
 otherwise. `services_attached_on_one_node` is what that concern actually looks
@@ -408,8 +405,8 @@ def vrf_peers_disagree(plan: Plan) -> Iterator[Finding]:
     faults that actually happen - a VRF only one node has, a VRF with routes
     and nowhere to send them, a default route on some peers and not others, a
     peer whose table is empty or an order of magnitude short - and it stops
-    short of naming the prefix that is missing, which would mean carrying every
-    prefix from every node (`NOT_YET`).
+    short of naming the prefix that is missing. Naming it means carrying every
+    prefix from every node, which is what `--with-routes` is for (0027).
 
     Only nodes that carry the VRF are compared. Nothing in a snapshot says
     which nodes *ought* to carry one, and inventing that would turn every
@@ -428,7 +425,11 @@ def vrf_peers_disagree(plan: Plan) -> Iterator[Finding]:
             yield from _vrf_alone(plan, name, holders[0])
             continue
         yield from _default_route_split(plan, name, holders)
-        yield from _counts_apart(plan, name, holders)
+        if any(vrf.routes for _, vrf in holders):
+            yield from _prefixes_missing(plan, name, holders)
+            yield from _prefixes_unresolved(plan, name, holders)
+        else:
+            yield from _counts_apart(plan, name, holders)
 
 
 RULES: tuple[Rule, ...] = (
@@ -505,6 +506,104 @@ def _default_route_split(
         advice="Traffic for anything unlisted leaves one way from some nodes and is dropped "
         "at the others.",
     )
+
+
+NAMED_AT_MOST = 6
+"""Prefixes named in one finding before it says "and N more".
+
+A finding is an annotation on a box somebody is looking at (0013). Six fits;
+four hundred is a file, and the file is the snapshot the run already wrote.
+"""
+
+
+def _prefixes_missing(
+    plan: Plan, name: str, holders: list[tuple[Device, Vrf]]
+) -> Iterator[Finding]:
+    """Prefixes the peers of one VRF do not agree on - by name (0027).
+
+    Only possible when the run was asked to keep the routes. It replaces the
+    count comparison rather than adding to it: once the prefixes are here,
+    "one peer is short by 300" is the same fault said worse.
+
+    Grouped by who is missing them, not by prefix, because the useful sentence
+    is "fe-04 has none of these six" and the useless one is six findings that
+    each name fe-04.
+
+    A prefix counts as one the peers have when at least half of them have it.
+    Every member of an L3 VSN should learn every prefix in it, including the
+    ones that are local somewhere else - but a plan is read by somebody who
+    filters and redistributes on purpose, and half is the line at which "one
+    node knows something" becomes "this node is the odd one out".
+    """
+    known: dict[str, set[str]] = {}
+    for device, vrf in holders:
+        for route in vrf.routes:
+            known.setdefault(route.prefix, set()).add(device.id)
+
+    everyone = {device.id for device, vrf in holders if vrf.routes}
+    quorum = max(1, len(everyone) // 2)
+    gaps: dict[tuple[str, ...], list[str]] = {}
+    for prefix, carriers in known.items():
+        missing = everyone - carriers
+        if not missing or len(carriers) < quorum:
+            continue
+        gaps.setdefault(tuple(sorted(missing)), []).append(prefix)
+
+    for absent, prefixes in sorted(gaps.items()):
+        yield Finding(
+            rule="vrf-prefixes-missing-on-peers",
+            severity=WARNING,
+            title=f"VRF {name} on {_labels(plan, absent)} is missing "
+            f"{len(prefixes)} prefix{'' if len(prefixes) == 1 else 'es'} its peers have",
+            devices=tuple(sorted(everyone)),
+            evidence=_some(sorted(prefixes)),
+            advice="Every node in one VSN should learn the same prefixes. Check the VSN "
+            "I-SID and what IS-IS accepts there.",
+        )
+
+
+def _prefixes_unresolved(
+    plan: Plan, name: str, holders: list[tuple[Device, Vrf]]
+) -> Iterator[Finding]:
+    """A prefix a node holds and cannot forward, while a peer can (0027).
+
+    This is section 7's sentence taken literally: the route is there and points
+    nowhere, so traffic for it dies at this node and lives at the next one. A
+    local route is not this - its next hop is the node's own address, which is
+    why `_routes` keeps local hops rather than blanking them.
+    """
+    resolved: dict[str, set[str]] = {}
+    unresolved: dict[str, set[str]] = {}
+    for device, vrf in holders:
+        for route in vrf.routes:
+            where = resolved if route.via else unresolved
+            where.setdefault(route.prefix, set()).add(device.id)
+
+    stuck: dict[str, list[str]] = {}
+    for prefix, nodes in unresolved.items():
+        if not resolved.get(prefix):
+            continue
+        for node in nodes:
+            stuck.setdefault(node, []).append(prefix)
+
+    for node, prefixes in sorted(stuck.items()):
+        yield Finding(
+            rule="vrf-prefix-unresolved",
+            severity=WARNING,
+            title=f"VRF {name} on {_label(plan, node)} cannot forward "
+            f"{len(prefixes)} prefix{'' if len(prefixes) == 1 else 'es'} its peers can",
+            devices=(node,),
+            evidence=_some(sorted(prefixes)),
+            advice="The route is in the table with no next hop. Traffic for it is dropped "
+            "here and delivered from the peers.",
+        )
+
+
+def _some(items: list[str]) -> str:
+    """`a, b, c and 40 more`. A finding names enough to act on, not everything."""
+    shown = ", ".join(items[:NAMED_AT_MOST])
+    rest = len(items) - NAMED_AT_MOST
+    return f"{shown} and {rest} more" if rest > 0 else shown
 
 
 def _counts_apart(plan: Plan, name: str, holders: list[tuple[Device, Vrf]]) -> Iterator[Finding]:

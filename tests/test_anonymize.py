@@ -14,8 +14,19 @@ import pytest
 from conftest import Estate
 
 from netmapper.anonymize import Vault, anonymize, leaks
-from netmapper.collect import Discovery
-from netmapper.model import Device, Evidence, Link, Plan, Port, RunInfo, Source, Status, Vrf
+from netmapper.collect import Discovery, Options
+from netmapper.model import (
+    Device,
+    Evidence,
+    Link,
+    Plan,
+    Port,
+    Route,
+    RunInfo,
+    Source,
+    Status,
+    Vrf,
+)
 from netmapper.rules import annotate
 
 BuildEstate = Callable[..., Estate]
@@ -33,6 +44,19 @@ def lab_plan(estate: BuildEstate) -> Plan:
 
 def test_nothing_that_was_replaced_survives(lab_plan: Plan) -> None:
     anonymous, vault = anonymize(lab_plan, Vault(key=KEY))
+    assert leaks(anonymous, vault) == []
+
+
+def test_nothing_survives_a_verbose_plan_either(estate: BuildEstate) -> None:
+    """The real lab, with every prefix kept (0027): the sweep is what makes
+    `--anonymize` a promise, and a route is the one thing in a plan that is
+    nothing but addresses."""
+    plan = Discovery(estate(dict(LAB)), options=Options(keep_routes=True)).run("10.99.0.11")
+    kept = [
+        route for device in plan.devices.values() for vrf in device.vrfs for route in vrf.routes
+    ]
+    assert kept  # the captures really do carry routes
+    anonymous, vault = anonymize(annotate(plan), Vault(key=KEY))
     assert leaks(anonymous, vault) == []
 
 
@@ -127,6 +151,48 @@ def test_a_vrf_that_everyone_has_keeps_its_name() -> None:
     vault = Vault(key=KEY)
     assert vault.vrf("GlobalRouter") == "GlobalRouter"
     assert vault.vrf("customer-acme") == "vrf-1"
+
+
+def test_a_prefix_keeps_its_length_and_the_default_route_keeps_itself() -> None:
+    vault = Vault(key=KEY)
+    replaced = vault.prefix("10.44.7.0/24")
+    assert replaced.endswith("/24")
+    assert replaced != "10.44.7.0/24"
+    assert vault.prefix("0.0.0.0/0") == "0.0.0.0/0"
+    assert vault.prefix("10.44.7.0/24") == replaced
+
+
+def test_a_prefix_and_an_address_in_one_subnet_stay_in_one_subnet() -> None:
+    """Otherwise the routing layer stops making sense after anonymising it (0019)."""
+    vault = Vault(key=KEY)
+    prefix = vault.prefix("10.44.7.0/24").removesuffix("/24")
+    address = vault.address("10.44.7.9")
+    assert prefix.rsplit(".", 1)[0] == address.rsplit(".", 1)[0]
+
+
+def test_kept_routes_are_replaced_and_nothing_real_survives() -> None:
+    plan = Plan(
+        run=RunInfo(run_id="r", started="now"),
+        devices={
+            "a": Device(
+                id="a",
+                name="core-01",
+                status=Status.READ,
+                vrfs=[
+                    Vrf(
+                        name="customer-acme",
+                        prefix_count=1,
+                        routes=[Route(prefix="10.44.7.0/24", via=("10.44.7.1",))],
+                    )
+                ],
+            )
+        },
+    )
+    hidden, vault = anonymize(plan, Vault(key=KEY))
+    route = next(iter(hidden.devices.values())).vrfs[0].routes[0]
+    assert route.prefix != "10.44.7.0/24"
+    assert route.via != ("10.44.7.1",)
+    assert leaks(hidden, vault) == []
 
 
 def test_free_text_is_scrubbed() -> None:

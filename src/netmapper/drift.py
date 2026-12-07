@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 
-from .model import Device, Link, Plan, Status, short_name
+from .model import Device, Link, Plan, Status, Vrf, short_name
 
 # What a change is about, in the order a report should present it.
 KIND_ORDER = (
@@ -273,16 +273,42 @@ def _routing_changes(old: Device, now: Device) -> Iterator[Change]:
             devices=(now.id,),
         )
     for name in sorted(set(before) & set(after)):
-        was, is_now = before[name].prefix_count, after[name].prefix_count
-        if was != is_now:
+        yield from _one_vrf_changes(now, name, before[name], after[name])
+
+
+def _one_vrf_changes(now: Device, name: str, was: Vrf, is_now: Vrf) -> Iterator[Change]:
+    """What changed inside one VRF between two runs.
+
+    The count is always there. The prefixes are there only if both runs were
+    asked to keep them (0027), and then they say which ones - including the
+    change a count cannot show, where one prefix arrived as another left.
+    """
+    note = _default_route(was.has_default_route, is_now.has_default_route)
+    gained: list[str] = []
+    lost: list[str] = []
+    if was.routes and is_now.routes:
+        old_set = {route.prefix for route in was.routes}
+        new_set = {route.prefix for route in is_now.routes}
+        gained = sorted(new_set - old_set)
+        lost = sorted(old_set - new_set)
+        if gained or lost:
             yield Change(
                 kind="routing",
-                title=f"{now.label} VRF {name} has {is_now} prefixes, was {was}",
-                detail=_default_route(
-                    before[name].has_default_route, after[name].has_default_route
-                ),
+                title=f"{now.label} VRF {name} has {is_now.prefix_count} prefixes, "
+                f"was {was.prefix_count}",
+                detail="; ".join(part for part in (_added_removed(gained, lost), note) if part),
                 devices=(now.id,),
             )
+            return
+
+    if was.prefix_count != is_now.prefix_count:
+        yield Change(
+            kind="routing",
+            title=f"{now.label} VRF {name} has {is_now.prefix_count} prefixes, "
+            f"was {was.prefix_count}",
+            detail=note,
+            devices=(now.id,),
+        )
 
 
 # --------------------------------------------------------------------- links

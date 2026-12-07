@@ -93,6 +93,7 @@ Useful flags:
 | `--per-site` | also write one set of files per site |
 | `--svg` | also write one SVG per layer |
 | `--anonymize` | pseudonyms instead of names, addresses and serials - for a plan that will be mailed on |
+| `--with-routes` | keep every VRF's prefixes in the snapshot. **A much larger file** - see below |
 | `--depth N` | read no further than N hops from the seed |
 | `--area`, `--site` | read only this SPB area or site |
 | `--no-expand` | the fabric only, follow no LLDP |
@@ -101,6 +102,53 @@ Useful flags:
 `plan` exits 1 when something critical is on the plan, 2 when it could not
 start. That is what to key a scheduled check off - though netmapper itself runs
 as a person, never as a service account (decision 0021).
+
+### The verbose snapshot
+
+By default a snapshot keeps a *summary* of each routing instance: how many
+prefixes it has, whether one of them is a default route, and the next hops,
+deduplicated. That is what the findings and the routing layer read, and it is
+why the snapshot of a 168-node estate is about **1.2 MB** - 0.66 MB of data and
+the rest the indenting that lets you read it. A file you can mail.
+
+`--with-routes` keeps every prefix instead, with the next hops the switch
+printed for it. It runs **no extra commands** and costs no extra time: the
+whole table is already read on every node, used for the summary, and thrown
+away. What it costs is space, and it is not a small multiple. Measured on a
+168-device estate with two routing instances a device:
+
+| prefixes per VRF | snapshot |
+|---|---|
+| summary only (the default) | 1.2 MB |
+| 200 | ~4 MB |
+| 1 000 | ~16 MB |
+| 5 000 | ~76 MB |
+
+One kept route is 43 to 55 bytes of JSON, depending on how long its next hops
+are, and a run holds one per prefix per VRF per device: at a thousand prefixes
+a VRF that is 336 000 of them.
+
+A full internet table in the GRT is not in that table because netmapper is not
+the tool to hold one. If that is your GRT, use `--with-routes` on a run scoped
+with `--area` or `--site`.
+
+Two consequences worth knowing before you pass it:
+
+- The verbose snapshot is written **compact**, on one line, rather than
+  indented. Indenting it is roughly three times the bytes - the numbers above
+  are the compact ones - and nobody reads a 45 MB file by eye. The default
+  snapshot is still indented, because at 1.2 MB the readability is free.
+- **The HTML, drawio and SVG are unchanged in size.** They show the VRF
+  summary, as they always did. `--with-routes` grows `run.json` alone, which is
+  the file that stays in the run store - so the plan you hand somebody is the
+  same plan either way.
+
+What you get for it: findings that name the prefixes rather than counting them
+- "VRF blue on fe-04 is missing 12 prefixes its peers have", "VRF blue on
+fe-04 cannot forward 3 prefixes its peers can" - and a `drift` that names the
+prefixes a VRF gained and lost, including the change a count cannot see, where
+one arrived as another left. `netmapper show <device>` marks the instances
+whose routes were kept.
 
 ## Read-only, twice over
 

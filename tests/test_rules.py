@@ -22,6 +22,7 @@ from netmapper.model import (
     Link,
     Plan,
     Port,
+    Route,
     RunInfo,
     Service,
     Source,
@@ -389,6 +390,95 @@ def test_a_peer_that_was_not_read_is_not_counted_as_a_peer() -> None:
     found = [f for f in findings(plan) if f.rule.startswith("vrf-")]
     assert [f.rule for f in found] == ["vrf-on-one-node"]
     assert found[0].evidence.endswith("no other node read carries blue")
+
+
+def vrf(name: str, *prefixes: str, via: str = "x") -> Vrf:
+    """A VRF carrying named prefixes, as `--with-routes` stores them (0027)."""
+    routes = [Route(prefix=prefix, via=(via,) if via else ()) for prefix in prefixes]
+    return Vrf(
+        name=name,
+        prefix_count=len(routes),
+        next_hops=(via,) if via else (),
+        routes=routes,
+    )
+
+
+def test_a_peer_missing_prefixes_is_named_with_them_when_the_routes_are_kept() -> None:
+    plan = plan_of(
+        switch("a", vrfs=[vrf("blue", "10.1.0.0/24", "10.2.0.0/24", "10.3.0.0/24")]),
+        switch("b", vrfs=[vrf("blue", "10.1.0.0/24", "10.2.0.0/24", "10.3.0.0/24")]),
+        switch("c", vrfs=[vrf("blue", "10.1.0.0/24")]),
+    )
+    found = [f for f in findings(plan) if f.rule == "vrf-prefixes-missing-on-peers"]
+    assert len(found) == 1
+    assert found[0].title == "VRF blue on c is missing 2 prefixes its peers have"
+    assert found[0].evidence == "10.2.0.0/24, 10.3.0.0/24"
+
+
+def test_missing_prefixes_are_grouped_by_who_is_missing_them() -> None:
+    """One sentence per node with a gap, not one per prefix."""
+    plan = plan_of(
+        switch("a", vrfs=[vrf("blue", "10.1.0.0/24", "10.2.0.0/24", "10.3.0.0/24")]),
+        switch("b", vrfs=[vrf("blue", "10.1.0.0/24", "10.2.0.0/24", "10.3.0.0/24")]),
+        switch("c", vrfs=[vrf("blue", "10.1.0.0/24")]),
+        switch("d", vrfs=[vrf("blue", "10.1.0.0/24")]),
+    )
+    found = [f for f in findings(plan) if f.rule == "vrf-prefixes-missing-on-peers"]
+    assert len(found) == 1
+    assert found[0].title.startswith("VRF blue on c, d is missing 2 prefixes")
+
+
+def test_a_finding_names_six_prefixes_and_counts_the_rest() -> None:
+    many = [f"10.{n}.0.0/24" for n in range(20)]
+    plan = plan_of(
+        switch("a", vrfs=[vrf("blue", *many)]),
+        switch("b", vrfs=[vrf("blue", *many)]),
+        switch("c", vrfs=[vrf("blue", many[0])]),
+    )
+    found = next(f for f in findings(plan) if f.rule == "vrf-prefixes-missing-on-peers")
+    assert found.evidence.endswith("and 13 more")
+    assert len(found.evidence.split(", ")) == 6
+
+
+def test_the_counts_rule_gives_way_to_the_prefixes_rule() -> None:
+    """Two rules saying the same thing twice is how a findings list stops being read."""
+    plan = plan_of(
+        switch("a", vrfs=[vrf("blue", *[f"10.{n}.0.0/24" for n in range(40)])]),
+        switch("b", vrfs=[vrf("blue", "10.0.0.0/24")]),
+    )
+    hit = [f.rule for f in findings(plan) if f.rule.startswith("vrf-")]
+    assert hit == ["vrf-prefixes-missing-on-peers"]
+
+
+def test_a_prefix_one_node_cannot_forward_while_its_peers_can() -> None:
+    plan = plan_of(
+        switch("a", vrfs=[vrf("blue", "10.1.0.0/24", via="b")]),
+        switch(
+            "b",
+            vrfs=[
+                Vrf(
+                    name="blue",
+                    prefix_count=1,
+                    next_hops=("a",),
+                    routes=[Route(prefix="10.1.0.0/24")],
+                )
+            ],
+        ),
+    )
+    found = [f for f in findings(plan) if f.rule == "vrf-prefix-unresolved"]
+    assert [f.devices for f in found] == [("b",)]
+    assert found[0].title == "VRF blue on b cannot forward 1 prefix its peers can"
+
+
+def test_a_prefix_nobody_can_forward_is_not_a_peer_disagreement() -> None:
+    """It is the same hole at both ends. `vrf-has-no-next-hop` already says so."""
+    plan = plan_of(
+        switch("a", vrfs=[Vrf(name="blue", prefix_count=1, routes=[Route(prefix="10.1.0.0/24")])]),
+        switch("b", vrfs=[Vrf(name="blue", prefix_count=1, routes=[Route(prefix="10.1.0.0/24")])]),
+    )
+    hit = [f.rule for f in findings(plan) if f.rule.startswith("vrf-")]
+    assert "vrf-prefix-unresolved" not in hit
+    assert hit.count("vrf-has-no-next-hop") == 2
 
 
 # ------------------------------------------------------- against the real lab

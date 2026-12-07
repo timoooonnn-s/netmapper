@@ -164,13 +164,33 @@ class Service:
 
 
 @dataclass
+class Route:
+    """One prefix in a VRF, and where the node that holds it sends that prefix.
+
+    Only present when a run was asked for it (`--with-routes`, 0027). Empty
+    `via` means the node has the prefix and nothing to forward it to - which is
+    the thing worth finding, and the reason the next hop is kept at all.
+    """
+
+    prefix: str
+    via: tuple[str, ...] = ()
+
+
+@dataclass
 class Vrf:
-    """A routing instance, for the routing layer."""
+    """A routing instance, for the routing layer.
+
+    The summary is always here and is what the rules and the renderers read.
+    `routes` is the verbose form: empty unless the run was asked for it, because
+    at estate size it is an order of magnitude more data than the rest of the
+    plan put together (0027).
+    """
 
     name: str
     has_default_route: bool = False
     prefix_count: int = 0
     next_hops: tuple[str, ...] = ()  # deduplicated, to attribute VRFs to links
+    routes: list[Route] = field(default_factory=list)
 
 
 @dataclass
@@ -385,6 +405,7 @@ _NESTED: dict[str, type] = {
     "Port": Port,
     "Bundle": Bundle,
     "Service": Service,
+    "Route": Route,
     "Vrf": Vrf,
     "Device": Device,
     "Link": Link,

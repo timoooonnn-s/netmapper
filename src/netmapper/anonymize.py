@@ -112,6 +112,24 @@ class Vault:
         self._addresses[text] = replacement
         return replacement
 
+    def prefix(self, raw: str) -> str:
+        """A route's prefix, keeping its length: `10.1.2.0/24` -> `10.7.0.0/24`.
+
+        The default route is nobody's address and stays as it is - replacing
+        `0.0.0.0/0` would make a plan unreadable for no gain. Everything else
+        goes through `address`, so a prefix and an interface in the same subnet
+        land in the same subnet afterwards, and the sweep sees both (0019).
+        """
+        text = (raw or "").strip()
+        if not text:
+            return ""
+        network, slash, length = text.partition("/")
+        if not slash:
+            return self.address(text)
+        if network in {"0.0.0.0", "::"}:
+            return text
+        return f"{self.address(network)}/{length}"
+
     def mac(self, raw: str) -> str:
         """The vendor half stays - it is on the plan on purpose (0005)."""
         normalized = normalize_mac(raw)
@@ -309,6 +327,14 @@ def _vrf(vrf: Vrf, vault: Vault) -> Vrf:
         vrf,
         name=vault.vrf(vrf.name),
         next_hops=tuple(vault.address(hop) for hop in vrf.next_hops),
+        routes=[
+            replace(
+                route,
+                prefix=vault.prefix(route.prefix),
+                via=tuple(vault.address(hop) for hop in route.via),
+            )
+            for route in vrf.routes
+        ],
     )
 
 

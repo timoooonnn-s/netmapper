@@ -27,6 +27,11 @@ def new_run_id(now: datetime | None = None) -> str:
     return (now or datetime.now(UTC).astimezone()).strftime(RUN_ID_FORMAT)
 
 
+def _carries_routes(plan: Plan) -> bool:
+    """True when any VRF in the plan kept its prefixes (0027)."""
+    return any(vrf.routes for device in plan.devices.values() for vrf in device.vrfs)
+
+
 def safe_name(raw: str, fallback: str = "all") -> str:
     """A site name that is safe in a file name on Windows and on a share."""
     cleaned = UNSAFE_IN_NAME.sub("-", raw.strip()).strip("-.")
@@ -57,10 +62,23 @@ class RunStore:
         return f"{base}-{suffix}"
 
     def save(self, plan: Plan) -> Path:
+        """Write the snapshot. Indented, unless it is one of the verbose ones.
+
+        `indent=2` is there so a person can open a snapshot and read it, and it
+        costs little on the default one - 1.24 MB at estate size against 0.66 MB
+        of data. On a run that kept every prefix (0027) the same indenting is
+        roughly three times the size - 45 MB against 15 MB at a thousand
+        prefixes a VRF - and nobody reads that by eye anyway. So the verbose
+        form is written compact, and `test_scale` pins both numbers.
+        """
         directory = self.run_dir(plan.run.run_id)
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / "run.json"
-        path.write_text(json.dumps(plan_to_jsonable(plan), indent=2) + "\n")
+        document = plan_to_jsonable(plan)
+        if _carries_routes(plan):
+            path.write_text(json.dumps(document, separators=(",", ":")) + "\n")
+        else:
+            path.write_text(json.dumps(document, indent=2) + "\n")
         return directory
 
     def list_runs(self) -> list[str]:

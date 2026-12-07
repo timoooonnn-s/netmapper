@@ -23,10 +23,12 @@ from netmapper.model import (
     Link,
     Plan,
     Role,
+    Route,
     RunInfo,
     Service,
     Source,
     Status,
+    Vrf,
     normalize_mac,
     plan_from_jsonable,
     plan_to_jsonable,
@@ -82,6 +84,39 @@ def test_a_plan_survives_the_round_trip(tmp_path: Path) -> None:
     assert plan_to_jsonable(again) == plan_to_jsonable(plan)
     assert again.devices["a"].role is Role.BEB
     assert again.links[0].sources == (Source.ISIS,)
+
+
+def test_a_kept_route_survives_the_round_trip() -> None:
+    """A verbose snapshot is read back by `find`, `show` and `drift` (0027)."""
+    device = _device(
+        "a",
+        "sw-a",
+        vrfs=[
+            Vrf(
+                name="blue",
+                prefix_count=2,
+                routes=[
+                    Route(prefix="10.1.0.0/24", via=("fe-02", "fe-03")),
+                    Route(prefix="10.2.0.0/24"),
+                ],
+            )
+        ],
+    )
+    again = plan_from_jsonable(plan_to_jsonable(_plan(device)))
+    routes = again.devices["a"].vrfs[0].routes
+    assert isinstance(routes[0], Route)
+    assert routes[0].via == ("fe-02", "fe-03")
+    assert routes[1].via == ()
+
+
+def test_a_snapshot_from_before_routes_existed_still_loads() -> None:
+    """`_build` drops what it does not know and defaults what is not there."""
+    raw = plan_to_jsonable(_plan(_device("a", "sw-a", vrfs=[Vrf(name="blue", prefix_count=2)])))
+    for device in raw["devices"]:
+        for vrf in device["vrfs"]:
+            del vrf["routes"]
+    again = plan_from_jsonable(raw)
+    assert again.devices["a"].vrfs[0].routes == []
 
 
 def test_a_service_survives_the_round_trip() -> None:

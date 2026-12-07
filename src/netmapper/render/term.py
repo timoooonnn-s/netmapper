@@ -128,8 +128,10 @@ def device_detail(plan: Plan, device: Device) -> str:
         lines.append("")
         lines.append("VRFs")
         lines.extend(
-            f"{INDENT}{vrf.name:<16} {vrf.prefix_count} prefixes"
+            f"{INDENT}{vrf.name:<16} {vrf.prefix_count} "
+            f"prefix{'' if vrf.prefix_count == 1 else 'es'}"
             f"{'   default route' if vrf.has_default_route else ''}"
+            f"{'   routes kept' if vrf.routes else ''}"
             for vrf in device.vrfs
         )
     links = plan.links_of(device.id)

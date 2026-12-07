@@ -102,6 +102,10 @@ class Options:
     max_sessions: int = 500
     expand: bool = True  # follow LLDP beyond the fabric
     oui_file: str | None = None  # a local IEEE file, if one is configured (0005)
+    # Keep every VRF's prefixes rather than a count (0027). Off, because it
+    # is the one option that changes the size of an artifact by an order of
+    # magnitude; it changes no command and costs no extra second.
+    keep_routes: bool = False
 
     # Scope. Empty means everything; a device outside it is on the plan from
     # what its neighbours said and is never dialled. Hitting a limit is a
@@ -282,7 +286,7 @@ class Discovery:
             if platform is None:
                 device.status = Status.FAILED
                 return None
-            return platform.collect(runner, device, deep=deep)
+            return platform.collect(runner, device, deep=deep, keep_routes=self.options.keep_routes)
         except Exception as exc:  # one device must never end the run
             device.status = Status.FAILED
             device.problems.append(f"collection failed: {exc}")

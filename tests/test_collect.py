@@ -289,6 +289,12 @@ def test_fabric_engine_only_leaves_another_platform_after_the_banner(lab: Estate
         options=Options(fabric_engine_only=True),
     ).run(SEED)
     assert lab.dialled == [SEED]  # the roster never arrived, so nothing followed
+    # One probe, not three: the other families' probes would be round trips
+    # spent on a box this run is going to decline anyway (0032).
+    assert lab.commands_to(SEED) == ["show sys-info"]
+    # Opened with the only profile this test handed in, and only once: the mode
+    # never reaches for a second login to a box it has already declined.
+    assert lab.profiles == [(SEED, "generic")]
     assert plan.read_devices() == []
     assert plan.devices[SEED].status is Status.SEEN  # not failed: we chose to stop
     assert any("reads Fabric Engine only" in title for title in _scope_findings(plan))
@@ -309,11 +315,49 @@ def test_fabric_engine_only_does_not_dial_what_lldp_already_named(lab: Estate) -
     assert discovery._looks_fabric_engine(quiet) is True
 
 
+def test_the_profile_a_session_opens_with_comes_from_what_is_already_known(
+    lab: Estate,
+) -> None:
+    """Which driver to dial with, decided before anything has answered (0032).
+
+    Three sources, in descending order of how much they are worth: a platform
+    already established, then the system description a neighbour gave us over
+    LLDP, then Fabric Engine, which is the family this estate is made of. An
+    address or a host name is never one of them - a naming convention is
+    somebody's habit, not evidence.
+    """
+    discovery = Discovery(lab)
+    settled = Device(id="a", platform="boss", description="Juniper Networks, Inc.")
+    described = Device(id="b", description="Juniper Networks, Inc. ex4300-48t, JUNOS 20.4R3")
+    engine = Device(id="c", description="5520-24T-FabricEngine (9.4.0.0)")
+    quiet = Device(id="d")
+    named = Device(id="e", name="srx-fra-01", mgmt_address="10.9.9.9")
+    assert discovery._profile_for(settled).netmiko_device_type == "extreme_ers"
+    assert discovery._profile_for(described).netmiko_device_type == "juniper_junos"
+    assert discovery._profile_for(engine).netmiko_device_type == "extreme_vsp"
+    assert discovery._profile_for(quiet).netmiko_device_type == "extreme_vsp"
+    assert discovery._profile_for(named).netmiko_device_type == "extreme_vsp"
+
+
+def test_fabric_engine_only_opens_fabric_engine_sessions_and_no_others(lab: Estate) -> None:
+    """The mode's promise is about the login, not only about the reading.
+
+    A box LLDP called a Juniper is normally dialled as one. In this mode it is
+    not dialled at all - and if it is reached some other way, the session that
+    reaches it is a Fabric Engine session, because that is the one profile this
+    run was told to use (0028).
+    """
+    discovery = Discovery(lab, options=Options(fabric_engine_only=True))
+    junos = Device(id="b", description="Juniper Networks, Inc. ex4300-48t, JUNOS 20.4R3")
+    assert discovery._profile_for(junos).netmiko_device_type == "extreme_vsp"
+
+
 class _ClaimsEverything:
     """A platform that recognises any banner, to stand in for a foreign box."""
 
     key = "something-else"
     netmiko_device_type = "generic"
+    probe = "show sys-info"
 
     def identifies(self, banner: str) -> bool:
         return True

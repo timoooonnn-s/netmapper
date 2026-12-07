@@ -110,8 +110,12 @@ reason beside it: a plan with holes in it beats no plan.
 | Juniper Junos | identity, ports, addresses, LLDP | **read it, do not act on it** - mapped from vendor documentation, never yet run against a real box |
 | anything else | a marked node: what was seen, by whom, and the vendor from its MAC (offline) | - |
 
-An ERS has no SPB nickname, no I-SIDs and no VRFs, and a plan that shows those
-blank on an ERS is correct, not incomplete. Nothing in here maps command output
+Each of the three is dialled with its own netmiko profile and asked its own
+probe, so a Junos or an ERS box is reached rather than only recognised through a
+neighbour (0032); a box nobody described in advance may cost one extra login,
+which counts against `--max-sessions` like any other. An ERS has no SPB
+nickname, no I-SIDs and no VRFs, and a plan that shows those blank on an ERS is
+correct, not incomplete. Nothing in here maps command output
 that nobody has seen; where the evidence is documentation rather than a capture,
 it says so - on the plan, in the module, and in the run's own warnings
 (decisions 0010, 0031).

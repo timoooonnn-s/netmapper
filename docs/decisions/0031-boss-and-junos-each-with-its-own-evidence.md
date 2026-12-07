@@ -169,6 +169,9 @@ documentation as a table:
 
 ## What is still open, and is not this record's to close
 
+**Closed on 2026-12-07 by 0032**, along the first of the two lines this
+section ends with. The reasoning below stays as it was written.
+
 **A non-Fabric-Engine device is still dialled with the Fabric Engine profile.**
 `collect._dial` opens the session before `_identify` asks `show sys-info`, and
 it passes no `device_type`, so every session opens as `voss`: netmiko driver

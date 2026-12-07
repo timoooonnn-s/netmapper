@@ -108,7 +108,11 @@ it. Give it a test for the shape it fires on *and* one for a shape it must not
 fire on; a rule that cries wolf is worse than no rule.
 
 **A platform** implements the `Platform` protocol in `platforms/base.py`:
-`identifies(banner)` and `collect(runner, device, *, deep, keep_routes)`. It
+`key`, `netmiko_device_type`, `probe` - the one command that makes that family
+introduce itself - plus `identifies(banner)` and `collect(runner, device, *,
+deep, keep_routes)`. `identifies` is handed any probe's output and any
+neighbour's LLDP system description, not only its own probe's reply, so it must
+match on words that belong to that family alone (0032). It
 fills in a `Device` and returns `Claim`s about what it can see; it resolves
 nothing - turning claims into links is `collect`'s job once every device has
 been read. A command it cannot run goes on `device.problems` and the rest
@@ -151,6 +155,9 @@ Break these and the tool is a different tool:
 5. **A gap is drawn, not hidden.** An unreadable device is still a node, with
    its reason; a scope limit is a finding naming what it left out.
 6. **No invented output.** See 0010, above.
+7. **Every session is counted.** One run opens at most `--max-sessions`
+   sessions, the second login a mis-guessed platform costs included (0028,
+   0032). A device the budget did not reach is a finding, never a quiet skip.
 
 ## Decision records
 

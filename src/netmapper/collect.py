@@ -25,6 +25,7 @@ transport contract, and the implementation of it comes from the session layer
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -49,8 +50,6 @@ from .platforms import PLATFORMS
 from .platforms.base import Claim, Collected, FabricMember, Platform, Runner
 from .platforms.fabric_engine import KEY as FABRIC_ENGINE
 from .site import SiteRules
-
-PROBE = "show sys-info"
 
 # LLDP capabilities worth a login attempt: a bridge or a router. The strings are
 # what VOSS prints - `Br / Rt`, `Br / Br` - lower-cased and split on non-letters.
@@ -134,14 +133,17 @@ class Options:
 class _Memo:
     """A session that answers a repeated command from memory.
 
-    Discovery runs `show sys-info` to pick the platform, and the platform runs it
-    again as the first of its own steps. Caching makes that one round trip
-    instead of two without either side knowing about the other.
+    Discovery probes the box to pick the platform, and the platform runs the
+    same identity command again as the first of its own steps. Caching makes
+    that one round trip instead of two without either side knowing about the
+    other. A reopened session gets a fresh memo, which is the point: the
+    answers from the wrong profile are not carried over (0032).
     """
 
     runner: Runner
     name: str = ""
     answers: dict[str, str] = field(default_factory=dict)
+    closed: bool = False
 
     def __post_init__(self) -> None:
         self.name = self.runner.name
@@ -152,7 +154,11 @@ class _Memo:
         return self.answers[command]
 
     def close(self) -> None:
-        self.runner.close()
+        # Closed twice when a reopen is refused by the session limit, and a
+        # transport asked to hang up twice is entitled to object.
+        if not self.closed:
+            self.closed = True
+            self.runner.close()
 
 
 @dataclass
@@ -251,6 +257,9 @@ class Discovery:
         self.sessions = 0
         self._dialable: set[int] = set()  # id() of devices LLDP called network gear
         self._hops: dict[int, int] = {}  # id() of device -> hops from the seed
+        # Sessions are counted from worker threads when a wrong profile costs a
+        # second login, so the counter needs a lock around it (0032).
+        self._lock = threading.Lock()
         self._out_of_scope: dict[str, list[str]] = {}  # why -> device labels
 
     # ------------------------------------------------------------------- the run
@@ -304,12 +313,13 @@ class Discovery:
         """One session, start to finish. Never raises: a device that cannot be
         read is a node with a reason on it (0005), not the end of the run.
         """
-        runner = self._dial(device)
+        opened_as = self._profile_for(device)
+        runner = self._dial(device, opened_as)
         if runner is None:
             return None
         deep = not self.roster  # the fabric-wide tables, until one session gives them
         try:
-            platform = self._identify(runner, device)
+            platform = self._identify(runner, device, opened_as)
             if self.options.fabric_engine_only and (
                 platform is None or platform.key != FABRIC_ENGINE
             ):
@@ -319,6 +329,11 @@ class Discovery:
             if platform is None:
                 device.status = Status.FAILED
                 return None
+            if platform.netmiko_device_type != opened_as.netmiko_device_type:
+                reopened = self._reopen(device, platform, runner)
+                if reopened is None:
+                    return None
+                runner = reopened
             return platform.collect(runner, device, deep=deep, keep_routes=self.options.keep_routes)
         except Exception as exc:  # one device must never end the run
             device.status = Status.FAILED
@@ -327,8 +342,69 @@ class Discovery:
         finally:
             runner.close()
 
-    def _dial(self, device: Device) -> Runner | None:
-        """Ping, then log in. Which of the two failed is what the plan shows."""
+    def _profile_for(self, device: Device) -> Platform:
+        """Which platform to open the session as, before anything has answered.
+
+        Free information only: the platform a previous session or a previous run
+        already established, else the LLDP system description a neighbour gave
+        us about this box, else Fabric Engine - which `platforms.PLATFORMS`
+        puts first because it is the family this tool is for and the one it
+        knows best (0031).
+
+        Guessing from an address or a host name is deliberately not here. A
+        naming convention is somebody's habit, and a wrong profile costs a
+        second login to find out (0032).
+
+        `--fabric-engine-only` short-circuits all of it: that run opens Fabric
+        Engine sessions and no others, whatever a neighbour said (0028).
+        """
+        if self.options.fabric_engine_only:
+            return self._fabric_engine()
+        if device.platform:
+            for platform in self.platforms:
+                if platform.key == device.platform:
+                    return platform
+        if device.description:
+            for platform in self.platforms:
+                if platform.identifies(device.description):
+                    return platform
+        return self.platforms[0]
+
+    def _fabric_engine(self) -> Platform:
+        """The Fabric Engine platform, or the first one a test handed us."""
+        for platform in self.platforms:
+            if platform.key == FABRIC_ENGINE:
+                return platform
+        return self.platforms[0]
+
+    def _reopen(self, device: Device, platform: Platform, old: Runner) -> Runner | None:
+        """The second login, when the profile we opened with was the wrong one.
+
+        The commands a platform runs are only half of reading it: the driver,
+        the paging command and whether there is an `enable` at all belong to the
+        profile the session was opened with, and those are wrong for an ERS or a
+        Junos box opened as VOSS. So a box that turns out to be something else
+        gets exactly one more session, counted against the same budget as any
+        other, and never a third (0032).
+        """
+        old.close()
+        with self._lock:
+            if self.sessions >= self.options.max_sessions:
+                self._note_scope(
+                    f"it is a {platform.key} device and the session limit left no room "
+                    "to open it again with the right profile",
+                    device,
+                )
+                return None
+            self.sessions += 1
+        self._say(f"{device.label}: reopening as {platform.key}")
+        return self._dial(device, platform)
+
+    def _dial(self, device: Device, platform: Platform) -> Runner | None:
+        """Ping, then log in, with `platform`'s netmiko profile.
+
+        Which of the two failed is what the plan shows.
+        """
         host = _host_of(device)
         if not host:
             device.problems.append("no address or name to dial")
@@ -343,7 +419,7 @@ class Discovery:
             # `workers / pace` sessions a second (0021).
             time.sleep(self.options.pace)
         try:
-            return _Memo(self.dialler.open(host))
+            return _Memo(self.dialler.open(host, device_type=platform.netmiko_device_type))
         except DialFailed as exc:
             # Not UNREACHABLE: it answered the ping a moment ago, so "nothing is
             # there" is the one thing this is not. Either the login was refused,
@@ -356,17 +432,39 @@ class Discovery:
             device.problems.append(f"{host}: {exc}")
         return None
 
-    def _identify(self, runner: Runner, device: Device) -> Platform | None:
-        """Which platform this is, from what it says about itself."""
-        try:
-            banner = runner.run(PROBE)
-        except Exception as exc:  # an unknown box may not have the command
-            device.problems.append(f"{PROBE}: {exc}")
-            return None
-        for platform in self.platforms:
-            if platform.identifies(banner):
-                return platform
-        device.problems.append(f"platform not recognised from {PROBE}")
+    def _identify(self, runner: Runner, device: Device, opened_as: Platform) -> Platform | None:
+        """Which platform this is, from what it says about itself.
+
+        The profile's own probe first, then the other platforms' probes in the
+        same session. `show sys-info` is not a Junos command and `show version`
+        is not how a VOSS box introduces itself, so one probe per family is the
+        price of recognising a box nobody described in advance - and a command
+        in a session that is already open is the cheap half of this (0032).
+
+        A probe's answer is offered to every platform, not just the one whose
+        probe it is: an ERS introduces itself in `show sys-info` as well.
+        """
+        # In Fabric Engine-only mode the box is read as Fabric Engine or not at
+        # all, so the other families' probes would be two round trips spent on
+        # a device this run is going to decline anyway.
+        order = [opened_as]
+        if not self.options.fabric_engine_only:
+            order += [platform for platform in self.platforms if platform is not opened_as]
+
+        asked: list[str] = []
+        for platform in order:
+            if platform.probe in asked:
+                continue
+            asked.append(platform.probe)
+            try:
+                answer = runner.run(platform.probe)
+            except Exception as exc:  # an unknown box may not have the command
+                device.problems.append(f"{platform.probe}: {exc}")
+                continue
+            for candidate in self.platforms:
+                if candidate.identifies(answer):
+                    return candidate
+        device.problems.append(f"platform not recognised from {', '.join(asked)}")
         return None
 
     # --------------------------------------------------------------- what it gave

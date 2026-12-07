@@ -30,11 +30,11 @@ def by_key(key: str) -> Platform | None:
 def identify(banner: str) -> Platform | None:
     """The platform that recognises itself in what a device said about itself.
 
-    `collect` asks `show sys-info`, which is Fabric Engine's and BOSS's identity
-    command and is not a Junos command at all - so a Junos box is recognised by
-    this only where the text comes from somewhere else, such as a neighbour's
-    LLDP system description. Decision 0031 records that gap and why closing it
-    is not this module's to close.
+    One piece of text, against all three. That text can be a probe's reply or a
+    neighbour's LLDP system description, and `collect` uses it for both: the
+    description decides which profile to dial, and the probes decide what the
+    box actually is (0032). Each platform carries the probe its own family
+    answers, because `show sys-info` is not a Junos command.
     """
     return next((platform for platform in PLATFORMS if platform.identifies(banner)), None)
 

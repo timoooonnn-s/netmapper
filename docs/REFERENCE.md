@@ -345,22 +345,43 @@ resolve to it; and the LLDP neighbours.
   Junos node contributes nothing to the routing layer; its links still come from
   both ends' LLDP.
 
-### The gap to know about
+### How a box is dialled, and how it is recognised (0032)
 
-**A non-Fabric-Engine device is still dialled with the Fabric Engine profile.**
-A session opens before the platform is known, and it opens as VOSS: the
-`extreme_vsp` driver, `terminal more disable`, `enable` first. On an ERS that
-misses the `Ctrl-Y` ritual BOSS wants; on a Junos box the paging command and
-`enable` are both wrong and `show sys-info` is not a command at all. So in
-practice such a device is recognised through a neighbour's LLDP description, and
-lands on the plan unread with its reason.
+A netmiko profile is not decoration: it carries the driver, the prompt pattern,
+the paging command and whether there is an `enable` step at all. VOSS's are not
+an ERS's, and certainly not Junos's. So the profile is chosen before the login,
+from what is already known **for free**:
 
-The two platforms are correct about output they are given. The path that gives
-it to them is not theirs, and closing it - dialling the profile LLDP suggests,
-or trying profiles in order - is a retry loop against 150 devices under one
-person's credentials, which is a decision to make on purpose.
+| | |
+|---|---|
+| a platform already established on that device | use it |
+| else the system description a neighbour gave over LLDP | the platform that recognises itself in it |
+| else | Fabric Engine - what this estate is made of |
 
-`--fabric-engine-only` skips both platforms by design: that is what it is for.
+An address or a host name is never used. A naming convention is somebody's
+habit, and acting on it would be a guess dressed as evidence.
+
+Then the box is asked to introduce itself. **Each platform carries its own
+probe** - `show sys-info` for Fabric Engine and BOSS, `show version` for Junos -
+and the probes of the other families are asked **in the session that is already
+open**, because a command on an open session is cheap and a login is not. Any
+platform may recognise itself in any probe's answer: an ERS names itself in
+Fabric Engine's probe, which is one round trip saved.
+
+If the platform that answered wants a different profile than the session was
+opened with, that session is closed and **exactly one** more is opened with the
+right profile. Never a third. The reopen prints a line
+(`gx-11-02: reopening as junos`) and is counted against `--max-sessions` like
+any other session - a run with no budget left recognises the box, leaves it
+`SEEN`, and says the limit is why.
+
+So the cost of a box nobody described in advance is up to two extra commands,
+plus one extra login if the first guess was the wrong family. A box LLDP already
+described costs neither.
+
+`--fabric-engine-only` is unaffected and still means what it says: that run
+opens Fabric Engine sessions and no others, asks one probe, and declines
+anything else before reading it.
 
 ---
 

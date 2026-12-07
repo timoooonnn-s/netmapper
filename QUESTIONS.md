@@ -49,12 +49,12 @@ runs as a person, under their own credentials, never as a service account (0021)
 
 ## In flight
 
-- **BOSS/ERS and Junos** are being written in their own session, from the
-  captures in your other repositories and from vendor documentation, under
-  0010's rule that doc-derived output is labelled as such. The half that was
-  mine is done: `--fabric-engine-only` dials Fabric Engine and nothing else, so
-  the day those platforms land you can still have a run that touches only the
-  family we are sure of (0028).
+- **BOSS/ERS and Junos are written** (0031), from the captures in your other
+  repositories and from vendor documentation, under 0010's rule that
+  doc-derived output is labelled as such. They are on the `boss-and-junos`
+  branch, not on `main`, waiting on fabric-weft's PR ahead of them.
+  `--fabric-engine-only` still gives you a run that touches only the family we
+  are sure of (0028).
 
 ---
 
@@ -81,6 +81,19 @@ Small, and listed only so nothing was changed quietly.
   **It cannot loop**: every device is interned once and only an unread one is
   ever dialled, so a cycle in the network is a cycle in the drawing and not in
   the crawl. That was already true - it was just nowhere anybody could see it.
+- **A box is now dialled as what it probably is** (0032). 0031 left one thing
+  open that I have since closed: every session used to open with the Fabric
+  Engine profile, so an ERS or a Junos box was recognised but never actually
+  read. Now each platform carries its own probe (`show sys-info` for Fabric
+  Engine and BOSS, `show version` for Junos), the profile a session opens with
+  comes from what is already free - a platform already established, else the
+  system description a neighbour gave over LLDP, else Fabric Engine - and the
+  other families' probes are asked in the session that is already open. Only a
+  box whose family we guessed wrong costs a second login: exactly one, counted
+  against the same 200-session budget, and a run with no room left says so
+  rather than quietly overrunning. Never guessed from a host name - a naming
+  convention is somebody's habit, not evidence. `--fabric-engine-only` is
+  unchanged and still opens Fabric Engine sessions and nothing else.
 - **Old ERS gear: the pin belongs to the host, not to netmapper** (0030). I read
   what switch-migrator does - it appends the SHA-1 key exchanges, CBC ciphers
   and `ssh-rsa`/`ssh-dss` host keys to the *end* of paramiko's preference lists,

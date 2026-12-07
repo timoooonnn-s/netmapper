@@ -332,6 +332,42 @@ def test_an_ers_seed_is_discovered_through_the_estate(estate: BuildEstate) -> No
     assert {"dvr-01", "dvr-02"} <= seen
 
 
+def test_an_ers_is_read_through_the_ers_profile_not_the_one_we_guessed(
+    estate: BuildEstate,
+) -> None:
+    """The banner is only half of it: the driver has to be right too (0032).
+
+    Nothing described this seed, so the first session opens as Fabric Engine -
+    and `show sys-info` is a command both families answer, so one probe names
+    this one. The reading itself then happens over a second session opened as
+    `extreme_ers`, because the paging and the login ritual of an ERS are not
+    VOSS's, and netmiko's profile is where those live.
+    """
+    seed = "10.0.0.9"
+    dialler = estate({seed: ERS})
+    plan = Discovery(dialler, options=Options(workers=1)).run(seed)
+    assert plan.devices[seed].status is Status.READ
+    assert dialler.profiles == [(seed, "extreme_vsp"), (seed, "extreme_ers")]
+
+
+def test_the_second_login_is_dropped_rather_than_exceed_the_session_limit(
+    estate: BuildEstate,
+) -> None:
+    """A reopen is a session and is counted as one (0028).
+
+    With room for exactly one, the box is recognised and then left: SEEN, with a
+    finding that says the limit is why, which is the same answer a run gives
+    any other device it ran out of budget for. Never a session nobody asked for.
+    """
+    seed = "10.0.0.9"
+    dialler = estate({seed: ERS})
+    plan = Discovery(dialler, options=Options(workers=1, max_sessions=1)).run(seed)
+    switch = plan.devices[seed]
+    assert switch.status is Status.SEEN
+    assert dialler.profiles == [(seed, "extreme_vsp")]
+    assert any("session limit left no room" in finding.title for finding in plan.findings)
+
+
 def test_a_fabric_engine_only_run_leaves_an_ers_alone(estate: BuildEstate) -> None:
     """0028's mode is a family filter and this platform is outside it by design.
     The switch stays SEEN rather than FAILED, and no second command is sent.

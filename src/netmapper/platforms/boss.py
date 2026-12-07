@@ -84,6 +84,9 @@ class Boss:
 
     key = KEY
     netmiko_device_type = "extreme_ers"
+    # The same command Fabric Engine probes with: an ERS answers it too, and
+    # names itself an "Ethernet Routing Switch" in the reply.
+    probe = "show sys-info"
 
     def identifies(self, banner: str) -> bool:
         lowered = banner.lower()

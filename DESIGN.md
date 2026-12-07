@@ -60,7 +60,7 @@ Two things keep it worth running between audits:
 one seed
    │
    ├─ 1. read it ───────────────────────────────────────────────┐
-   │     show sys-info -> platform                              │
+   │     probe -> platform (reopen once if it is not VOSS)      │
    │     in an SPB fabric?                                      │
    │        yes -> show isis lsdb + spbm nick-name              │
    │               = EVERY fabric member, from this one login   │
@@ -151,11 +151,15 @@ The three are registered in confidence order, which is also the order
 has no nickname, no I-SIDs and no VRFs, and a plan that draws those blank on an
 ERS is right.
 
-**Reaching a non-Fabric-Engine box is not solved yet.** Every session opens with
-the Fabric Engine profile and probes `show sys-info`, so a Junos box is still
-recognised only through a neighbour's LLDP. Fixing it means dialling the profile
-LLDP already suggests, or trying profiles in order - a retry against 150 devices
-under a person's own credentials (0021), and a decision rather than a patch.
+**A box is dialled as what it probably is, and read as what it turned out to
+be** (0032). Each platform carries its own probe - `show sys-info` for Fabric
+Engine and BOSS, `show version` for Junos - and the profile a session opens with
+comes from what is already known for free: a platform already established, else
+the system description a neighbour gave over LLDP, else Fabric Engine. Never
+from a host name. The other families' probes are then asked in the session that
+is already open, and only a family that wants a different netmiko profile costs
+a second login - exactly one, counted against the same session budget as
+everything else (0028).
 
 EXOS, FortiGate and Check Point are not supported. (0011)
 

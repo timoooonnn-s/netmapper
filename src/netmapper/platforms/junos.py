@@ -106,6 +106,9 @@ class Junos:
 
     key = KEY
     netmiko_device_type = "juniper_junos"
+    # `show sys-info` is not a Junos command at all, so this family needs a
+    # probe of its own (0032).
+    probe = "show version"
 
     def identifies(self, banner: str) -> bool:
         lowered = banner.lower()

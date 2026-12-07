@@ -24,7 +24,7 @@ from conftest import Estate, Refused, Replay
 from netmapper.collect import Discovery, Options
 from netmapper.model import Device, Role, Source, Status
 from netmapper.platforms import identify
-from netmapper.platforms.junos import PLATFORM, _role, port_key
+from netmapper.platforms.junos import KEY, PLATFORM, _role, port_key
 
 DOC = "junos-doc-derived"
 AE = "junos-doc-derived-ae-parents"
@@ -316,32 +316,31 @@ def test_a_box_that_refuses_a_command_is_still_read(replay: OpenCapture) -> None
     assert any("show lldp neighbors" in problem for problem in collected.device.problems)
 
 
-# --------------------------------------------------------- the gap this leaves
+# ------------------------------------------- reached, not only recognised
 
 
-def test_a_junos_box_is_not_discovered_by_the_sys_info_probe(estate: BuildEstate) -> None:
-    """The limitation decision 0031 records, pinned so nobody has to find it twice.
+def test_a_junos_seed_is_found_through_the_second_probe(estate: BuildEstate) -> None:
+    """Decision 0031's gap, now closed by 0032, pinned from the Junos side.
 
-    `collect` opens every session with the Fabric Engine profile and probes with
-    `show sys-info`, which is not a Junos command. So a Junos box reached by
-    discovery answers the probe with an error, no platform recognises itself in
-    it, and the device lands on the plan as unread with the reason on it - which
-    is 0005 behaving correctly over a gap that is `collect`'s and `dial`'s to
-    close, not this platform's.
+    Nothing describes a seed, so the session opens as Fabric Engine and probes
+    `show sys-info`, which is not a Junos command. The refusal is recorded and
+    the run asks the next family's probe *in the same session*: `show version`
+    names Junos, so the box is reopened once with the Juniper profile and read
+    through it. Two logins, and the plan says what it is.
     """
     seed = "10.0.0.1"
     dialler = estate({seed: DOC})
     plan = Discovery(dialler, options=Options(workers=1)).run(seed)
     device = plan.devices[seed]
-    assert device.status is Status.FAILED
-    assert device.platform == ""
-    assert dialler.commands_to(seed) == ["show sys-info"]
+    assert device.status is Status.READ
+    assert device.platform == KEY
+    assert dialler.profiles == [(seed, "extreme_vsp"), (seed, "juniper_junos")]
     assert any("show sys-info" in problem for problem in device.problems)
 
 
 def test_the_platform_itself_reads_the_box_once_it_is_handed_a_session(srx: Replay) -> None:
-    """The other half of the sentence above: given the session, everything works.
-    What is missing is the route to it, not the reading of it."""
+    """Given the session, everything works: it was the route to it that was
+    missing, never the reading of it."""
     collected = PLATFORM.collect(srx, Device(id="10.0.0.1"), deep=False)
     assert collected.device.status is Status.READ
     assert collected.device.model == "srx1600"

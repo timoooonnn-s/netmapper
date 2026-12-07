@@ -9,7 +9,7 @@ Ordered by how much is riding on them.
 
 ---
 
-## 1. The session layer is on fabric-weft's `main`, locally. It needs pushing.
+## 1. The session layer is on fabric-weft's `main`. Only GitLab is open.
 
 **Settled, and not by me.** `show-session` is gone - checkout, git history and
 all - and its replacement is better: the session layer now lives in fabric-weft
@@ -29,22 +29,18 @@ a real TCP attempt, `DialFailed` with a one-line reason, and the same from the
 zipapp. I did not rebuild `show-session`: two copies of one layer is the thing
 0017 exists to prevent.
 
-**Where it is now.** You said to put it in the repository, so it is: merged
-into `main` in `../fabric-engine-parser` with a merge commit that says what
-landed and why, 1405 tests, ruff and mypy clean on `main` afterwards, and
-netmapper's own 287 still passing against it. `main` is **three commits ahead
-of `origin/main` and nothing is pushed**.
+**Where it is now.** On `main`, pushed.
+[PR #3](https://github.com/timoooonnn-s/fabric-engine-parser/pull/3) is merged -
+you merged it yourself, as `87f2ce4`, while I was working on the verbose
+snapshot. I had merged `session-layer` into my local `main` in parallel, which
+produced the same tree by a different commit; when the push was rejected I
+fetched, compared the two trees (identical), and reset the checkout onto your
+`origin/main` rather than pushing a duplicate merge. Nothing of mine needed
+pushing. Verified afterwards on the real `main`: fabric-weft 1405 tests, ruff
+and mypy clean; netmapper 287 against it.
 
 **What I need from you.**
 
-- **The push, and where to.** This checkout has one remote, your GitHub
-  (`origin` and `fabric-engine-parser`, same URL), and the company GitLab you
-  named is not configured here - I have no URL for it and would not add a
-  remote or push to a company server on my own. Say the word and I will push
-  `main` to GitHub, which also closes
-  [PR #3](https://github.com/timoooonnn-s/fabric-engine-parser/pull/3); give me
-  the GitLab URL and I will add the remote, but the push there, with whatever
-  it needs in the way of VPN and credentials, is yours.
 - **Which repository is canonical.** If GitLab is the real fabric-weft and
   GitHub is a mirror, that is worth a line in fabric-weft's README, because the
   next person to extract something into it will push it to whichever one they

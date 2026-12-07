@@ -164,9 +164,15 @@ bound at the edge and rides the whole fabric, so no link carries a particular
 service. A service attached on exactly one node is what that concern looks like
 in data that exists.
 
-One rule is still unwritten - a VRF whose routes point where its peers' do not,
-which needs per-prefix routing tables from every node. `rules.NOT_YET` names it,
-so the gap is on the record rather than merely absent.
+The VRF rule is written and reads the per-VRF summary the snapshot already has -
+a count, a default-route flag, the next hops (0026). It says a VRF only one node
+carries, a VRF with routes and no next hop, a default route some peers have and
+others do not, and a peer whose table is empty or an order of magnitude short.
+It cannot say *which* prefix a peer is missing: that means keeping every prefix
+from every node, eight times the whole plan at estate size, and `rules.NOT_YET`
+is down to that one degree of detail. The GRT is left out of the comparisons - a
+core with a full table and an edge with a default route is a network, not a
+fault.
 
 ## 8. Layout
 

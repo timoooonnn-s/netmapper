@@ -13,11 +13,13 @@ come out of the snapshot and `graph`.
 
 *Fabric*: the ones that actually break a Fabric Connect network. An SMLT with no
 vIST partner, a bundle with a member down, a nickname collision, a VLAN two
-nodes bind to different I-SIDs, and a service with one attachment point. The
-last two read the per-device I-SID bindings the snapshot carries (0025). One
-item of section 7's list is still unwritten - a VRF whose routes point where its
-peers' do not - and it is named in `NOT_YET` rather than half-written, because a
-rule that only sometimes has its input is a rule nobody trusts.
+nodes bind to different I-SIDs, a service with one attachment point, and a VRF
+whose routes do not point where its peers' do. The I-SID ones read the
+per-device bindings the snapshot carries (0025); the VRF one reads the per-VRF
+summary, which is a count, a default-route flag and the next hops. That is
+enough to say two peers disagree and not enough to name the prefix one of them
+is missing - see `NOT_YET`, which is now about detail rather than about a rule
+nobody wrote.
 
 A rule is a function from a plan to findings. Adding one is one line in `RULES`.
 """
@@ -35,6 +37,7 @@ from .model import (
     Plan,
     Source,
     Status,
+    Vrf,
     short_name,
 )
 
@@ -44,18 +47,22 @@ INFO = "info"
 
 # Section 7 rules that need data the snapshot does not hold yet. Listed so the
 # gap is visible in the code rather than only in somebody's memory.
-NOT_YET = ("a VRF whose routes point where its peers' do not",)
-"""What section 7 still promises and the snapshot still cannot feed.
+NOT_YET = ("which prefixes a VRF's peers are missing, rather than that they differ",)
+"""What section 7 promises and the snapshot still cannot feed.
 
-The VLAN/I-SID one is written (0025). "An adjacency up with no I-SID on the
-link" is not, and will not be in this shape: on SPB an I-SID is bound at the
-edge and rides the whole fabric, so no link carries a particular service and
-nothing a switch reports says otherwise. `services_attached_on_one_node` is
-what that concern actually looks like in data - a service with nowhere to go.
+Every rule on section 7's list is written. What is left is one degree of
+detail: `vrf_peers_disagree` can say that two peers of a VRF do not agree, and
+cannot say which prefix is absent, because the snapshot keeps a count and the
+next hops rather than the table. Keeping the prefixes themselves is 5.9 MB
+against a 0.70 MB plan at the estate size of 0012 - eight times the artifact
+0019 says somebody mails to a colleague - so it is question 2 in QUESTIONS.md
+and not a decision a rule gets to make.
 
-The VRF one needs per-prefix routing tables from every node to compare, which
-is a different and much heavier snapshot than this one. Named here so the gap
-is visible in the code rather than only in somebody's memory.
+"An adjacency up with no I-SID on the link" is not here, and will not be in
+this shape: on SPB an I-SID is bound at the edge and rides the whole fabric, so
+no link carries a particular service and nothing a switch reports says
+otherwise. `services_attached_on_one_node` is what that concern actually looks
+like in data - a service with nowhere to go.
 """
 
 # How a device that could not be read is reported. Unreachable is the mild one -
@@ -376,6 +383,54 @@ def services_attached_on_one_node(plan: Plan) -> Iterator[Finding]:
         )
 
 
+GRT = "GlobalRouter"
+"""The global routing table, left out of every peer comparison below.
+
+Every node has one, and a core carrying a full table while an edge carries a
+default route is the normal shape of a network rather than a finding. An L3 VSN
+is the opposite: it exists to be the same at every node that joins it.
+"""
+
+WILDLY_APART = 10
+"""An order of magnitude between the smallest and largest peer of one VRF.
+
+Peers of an L3 VSN are rarely identical - one node has a few local prefixes the
+others do not - so a few percent is nothing. Ten times is not a difference in
+local prefixes, it is a node that is not learning.
+"""
+
+
+def vrf_peers_disagree(plan: Plan) -> Iterator[Finding]:
+    """A VRF whose routes do not point where its peers' do (DESIGN section 7).
+
+    Said from what the snapshot already carries: per VRF, a count, whether
+    there is a default route, and the deduplicated next hops. That catches the
+    faults that actually happen - a VRF only one node has, a VRF with routes
+    and nowhere to send them, a default route on some peers and not others, a
+    peer whose table is empty or an order of magnitude short - and it stops
+    short of naming the prefix that is missing, which would mean carrying every
+    prefix from every node (`NOT_YET`).
+
+    Only nodes that carry the VRF are compared. Nothing in a snapshot says
+    which nodes *ought* to carry one, and inventing that would turn every
+    deliberate two-node VSN into a finding against the other hundred and sixty.
+    """
+    carried: dict[str, list[tuple[Device, Vrf]]] = {}
+    for device in _sorted(plan.read_devices()):
+        for vrf in device.vrfs:
+            carried.setdefault(vrf.name, []).append((device, vrf))
+
+    for name, holders in sorted(carried.items()):
+        if name == GRT:
+            continue
+        yield from _no_next_hop(plan, name, holders)
+        if len(holders) == 1:
+            yield from _vrf_alone(plan, name, holders[0])
+            continue
+        yield from _default_route_split(plan, name, holders)
+        yield from _counts_apart(plan, name, holders)
+
+
 RULES: tuple[Rule, ...] = (
     unread_devices,
     one_sided_links,
@@ -388,7 +443,110 @@ RULES: tuple[Rule, ...] = (
     bundles_missing_a_member,
     vlan_isid_disagreements,
     services_attached_on_one_node,
+    vrf_peers_disagree,
 )
+
+
+def _prefixes(count: int) -> str:
+    """`6 prefixes`, or `1 prefix`. A finding somebody reads aloud should read."""
+    return f"{count} prefix" if count == 1 else f"{count} prefixes"
+
+
+def _no_next_hop(plan: Plan, name: str, holders: list[tuple[Device, Vrf]]) -> Iterator[Finding]:
+    """Prefixes in the VRF and nothing to send them to.
+
+    True of a node on its own, so it does not need a peer to compare against:
+    a routing instance with routes and no next hop forwards nothing off the
+    box. Usually the VSN I-SID was never bound, or IS-IS is not redistributing.
+    """
+    for device, vrf in holders:
+        if not vrf.prefix_count or vrf.next_hops:
+            continue
+        yield Finding(
+            rule="vrf-has-no-next-hop",
+            severity=WARNING,
+            title=f"VRF {name} on {_label(plan, device.id)} has routes and no next hop",
+            devices=(device.id,),
+            evidence=f"{_prefixes(vrf.prefix_count)}, no next hop; "
+            f"{len(holders)} nodes carry {name}"
+            if len(holders) > 1
+            else f"{_prefixes(vrf.prefix_count)}, no next hop",
+            advice="Local prefixes only. Nothing in this VRF leaves the node.",
+        )
+
+
+def _vrf_alone(plan: Plan, name: str, holder: tuple[Device, Vrf]) -> Iterator[Finding]:
+    """One node with a VRF nobody else has."""
+    device, vrf = holder
+    yield Finding(
+        rule="vrf-on-one-node",
+        severity=INFO,
+        title=f"VRF {name} exists on {_label(plan, device.id)} only",
+        devices=(device.id,),
+        evidence=f"{_prefixes(vrf.prefix_count)}; no other node read carries {name}",
+        advice="An L3 VSN with one member routes between its own interfaces and nothing else.",
+    )
+
+
+def _default_route_split(
+    plan: Plan, name: str, holders: list[tuple[Device, Vrf]]
+) -> Iterator[Finding]:
+    """A default route some peers of one VRF have and others do not."""
+    with_it = [device.id for device, vrf in holders if vrf.has_default_route]
+    without = [device.id for device, vrf in holders if not vrf.has_default_route]
+    if not with_it or not without:
+        return
+    yield Finding(
+        rule="vrf-default-route-disagreement",
+        severity=WARNING,
+        title=f"VRF {name} has a default route on {len(with_it)} of {len(holders)} nodes",
+        devices=tuple(sorted(with_it + without)),
+        evidence=f"present on {_labels(plan, with_it)}; absent on {_labels(plan, without)}",
+        advice="Traffic for anything unlisted leaves one way from some nodes and is dropped "
+        "at the others.",
+    )
+
+
+def _counts_apart(plan: Plan, name: str, holders: list[tuple[Device, Vrf]]) -> Iterator[Finding]:
+    """Peers of one VRF whose tables are nowhere near the same size.
+
+    Two shapes, because they read differently to whoever is holding the plan: a
+    peer with nothing at all in the VRF, and a peer an order of magnitude short
+    of the rest.
+    """
+    counts = {device.id: vrf.prefix_count for device, vrf in holders}
+    empty = sorted(node for node, count in counts.items() if not count)
+    filled = sorted(node for node, count in counts.items() if count)
+    if empty and filled:
+        yield Finding(
+            rule="vrf-empty-on-some-peers",
+            severity=WARNING,
+            title=f"VRF {name} is empty on {_labels(plan, empty)}",
+            devices=tuple(sorted(counts)),
+            evidence=f"no prefixes there; {_prefixes(max(counts.values()))} at most "
+            f"elsewhere ({_labels(plan, filled)})",
+            advice="The instance exists and has learned nothing. Check the VSN I-SID and "
+            "whether IS-IS accepts its routes.",
+        )
+        return
+
+    if len(filled) < 2:
+        return
+    low = min(counts[node] for node in filled)
+    high = max(counts[node] for node in filled)
+    if high < low * WILDLY_APART:
+        return
+    short = sorted(node for node in filled if counts[node] * WILDLY_APART <= high)
+    yield Finding(
+        rule="vrf-prefix-counts-disagree",
+        severity=WARNING,
+        title=f"VRF {name} holds {low} prefixes on one node and {high} on another",
+        devices=tuple(sorted(counts)),
+        evidence="; ".join(f"{_label(plan, node)} {counts[node]}" for node in sorted(counts))
+        + f"; short on {_labels(plan, short)}",
+        advice="Peers of one VSN should see nearly the same table. Which prefixes are "
+        "missing is a live question - the plan keeps counts, not routes.",
+    )
 
 
 # ---------------------------------------------------------------------- helpers

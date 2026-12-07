@@ -26,6 +26,7 @@ from netmapper.model import (
     Service,
     Source,
     Status,
+    Vrf,
 )
 from netmapper.rules import findings, structural
 
@@ -298,6 +299,98 @@ def test_a_device_nobody_read_cannot_disagree_about_anything() -> None:
     assert "service-attached-on-one-node" not in rules_hit(plan)
 
 
+# ------------------------------------------------------------------- VRF peers
+
+
+def test_a_vrf_with_routes_and_no_next_hop_is_a_warning() -> None:
+    plan = plan_of(
+        switch("a", vrfs=[Vrf(name="blue", prefix_count=4, next_hops=("b",))]),
+        switch("b", vrfs=[Vrf(name="blue", prefix_count=4)]),
+    )
+    found = [f for f in findings(plan) if f.rule == "vrf-has-no-next-hop"]
+    assert [f.devices for f in found] == [("b",)]
+    assert found[0].severity == "warning"
+    assert "4 prefixes, no next hop" in found[0].evidence
+
+
+def test_the_global_router_is_never_compared_against_its_peers() -> None:
+    """A core with a full table and an edge with six routes is a network, not a fault."""
+    plan = plan_of(
+        switch("a", vrfs=[Vrf(name="GlobalRouter", prefix_count=9000, next_hops=("b",))]),
+        switch("b", vrfs=[Vrf(name="GlobalRouter", prefix_count=6, has_default_route=True)]),
+    )
+    assert [f for f in findings(plan) if f.rule.startswith("vrf-")] == []
+
+
+def test_a_vrf_only_one_node_carries_is_reported_once() -> None:
+    plan = plan_of(
+        switch("a", vrfs=[Vrf(name="blue", prefix_count=3, next_hops=("x",))]),
+        switch("b", vrfs=[Vrf(name="red", prefix_count=3, next_hops=("x",))]),
+    )
+    found = [f for f in findings(plan) if f.rule == "vrf-on-one-node"]
+    assert sorted(f.devices for f in found) == [("a",), ("b",)]
+    assert all(f.severity == "info" for f in found)
+
+
+def test_a_default_route_some_peers_have_and_others_do_not() -> None:
+    plan = plan_of(
+        switch(
+            "a", vrfs=[Vrf(name="blue", prefix_count=9, has_default_route=True, next_hops=("b",))]
+        ),
+        switch("b", vrfs=[Vrf(name="blue", prefix_count=9, next_hops=("a",))]),
+        switch("c", vrfs=[Vrf(name="blue", prefix_count=9, next_hops=("a",))]),
+    )
+    found = [f for f in findings(plan) if f.rule == "vrf-default-route-disagreement"]
+    assert len(found) == 1
+    assert found[0].devices == ("a", "b", "c")
+    assert "1 of 3" in found[0].title
+
+
+def test_a_vrf_empty_on_one_peer_and_full_on_the_rest() -> None:
+    plan = plan_of(
+        switch("a", vrfs=[Vrf(name="blue", prefix_count=40, next_hops=("b",))]),
+        switch("b", vrfs=[Vrf(name="blue", prefix_count=40, next_hops=("a",))]),
+        switch("c", vrfs=[Vrf(name="blue")]),
+    )
+    hit = [f for f in findings(plan) if f.rule.startswith("vrf-")]
+    assert [f.rule for f in hit] == ["vrf-empty-on-some-peers"]
+    assert "c" in hit[0].title
+
+
+def test_peers_an_order_of_magnitude_apart_are_reported_and_near_ones_are_not() -> None:
+    """A few local prefixes is the normal difference. Ten times is a node not learning."""
+    close = plan_of(
+        switch("a", vrfs=[Vrf(name="blue", prefix_count=40, next_hops=("b",))]),
+        switch("b", vrfs=[Vrf(name="blue", prefix_count=37, next_hops=("a",))]),
+    )
+    assert "vrf-prefix-counts-disagree" not in rules_hit(close)
+
+    apart = plan_of(
+        switch("a", vrfs=[Vrf(name="blue", prefix_count=400, next_hops=("b",))]),
+        switch("b", vrfs=[Vrf(name="blue", prefix_count=4, next_hops=("a",))]),
+    )
+    found = [f for f in findings(apart) if f.rule == "vrf-prefix-counts-disagree"]
+    assert len(found) == 1
+    assert found[0].title.endswith("4 prefixes on one node and 400 on another")
+    assert "short on b" in found[0].evidence
+
+
+def test_a_peer_that_was_not_read_is_not_counted_as_a_peer() -> None:
+    """And the finding says so, rather than claiming the VRF is really alone.
+
+    A box that refused the login still carries whatever it carries (0005).
+    Comparing against a blank would invent a disagreement, so it is left out
+    and the evidence is worded for somebody who can see the hole in the plan.
+    """
+    plan = plan_of(
+        switch("a", vrfs=[Vrf(name="blue", prefix_count=9, next_hops=("b",))]),
+        Device(id="b", name="b", status=Status.REFUSED, vrfs=[Vrf(name="blue")]),
+    )
+    found = [f for f in findings(plan) if f.rule.startswith("vrf-")]
+    assert [f.rule for f in found] == ["vrf-on-one-node"]
+    assert found[0].evidence.endswith("no other node read carries blue")
+
+
 # ------------------------------------------------------- against the real lab
 
 
@@ -324,3 +417,14 @@ def test_the_lab_yields_the_findings_the_lab_has(estate: Callable[..., Estate]) 
         for isid in (int(finding.title.split()[1]),)
     }
     assert lonely == {20030, 30100}
+
+    # The L3 VSN in that lab is real and half-finished: `blue` is on fe-03 and
+    # fe-04, and fe-04's copy has a prefix and nothing to send it to. This is
+    # the last of section 7's list, said from the counts and next hops the
+    # snapshot already carries.
+    vrf_hits = {finding.rule for finding in plan.findings if finding.rule.startswith("vrf-")}
+    assert vrf_hits == {"vrf-has-no-next-hop"}
+    no_hop = next(f for f in plan.findings if f.rule == "vrf-has-no-next-hop")
+    assert no_hop.title.startswith("VRF blue on ")
+    assert "fe-04" in no_hop.title
+    assert "1 prefix," in no_hop.evidence

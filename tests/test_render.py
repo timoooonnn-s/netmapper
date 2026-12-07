@@ -19,6 +19,8 @@ from xml.etree import ElementTree
 
 import pytest
 
+from netmapper import layers
+from netmapper.cli import layer_names
 from netmapper.drift import Change, Drift
 from netmapper.layers import LAYERS, Layer
 from netmapper.layout import Geometry, arrange, link_ends
@@ -390,3 +392,89 @@ def test_runs_names_the_latest() -> None:
     text = term.runs(["a", "b"], "plans")
     assert text.endswith("latest: b")
     assert "no runs" in term.runs([], "plans")
+
+
+# ---------------------------------------------------------------------- layers
+
+
+def test_a_layer_says_only_what_belongs_to_it() -> None:
+    """Same box, four different second lines - that is what a layer is (0015)."""
+    device = Device(
+        id="a",
+        name="gx-11-s72-p1",
+        status=Status.READ,
+        role=Role.BEB,
+        model="5520-24T",
+        release="9.0.1.0",
+        serial="SIM9",
+        nickname="0.11.72",
+        area="49.0001",
+        isids=(20010, 20020),
+        ports=[Port(name="1/1", oper_up=True), Port(name="1/2", oper_up=False)],
+        vrfs=[Vrf(name="GlobalRouter", prefix_count=8), Vrf(name="blue", prefix_count=2)],
+    )
+    said = {layer.key: layers.node_lines(layer, device) for layer in LAYERS}
+    assert said["physical"] == ["gx-11-s72-p1", "5520-24T", "1/2 ports up"]
+    assert said["fabric"] == ["gx-11-s72-p1", "0.11.72 49.0001", "2 I-SIDs"]
+    assert said["routing"] == ["gx-11-s72-p1", "GlobalRouter, blue", "10 routes"]
+    assert said["inventory"] == ["gx-11-s72-p1", "5520-24T", "9.0.1.0 SIM9"]
+
+
+def test_a_device_with_no_isids_says_what_it_is_instead() -> None:
+    bare = Device(id="a", name="core", status=Status.READ, role=Role.BCB)
+    assert layers.node_lines(LAYERS[1], bare) == ["core", "backbone core"]
+    edge = Device(id="b", name="edge", status=Status.READ, role=Role.BEB)
+    assert layers.node_lines(LAYERS[1], edge)[-1] == "backbone edge"
+    other = Device(id="c", name="rtr", status=Status.READ, role=Role.ROUTER)
+    assert layers.node_lines(LAYERS[1], other)[-1] == str(Role.ROUTER)
+
+
+def test_a_box_nobody_read_says_so_on_every_layer() -> None:
+    """0005: one honest line, on whichever layer you happen to be looking at."""
+    guessed = Device(id="a", name="ham-edge-01", status=Status.UNREACHABLE, vendor="Extreme")
+    for layer in LAYERS:
+        assert layers.node_lines(layer, guessed) == ["ham-edge-01", "Extreme - not read"]
+    nameless = Device(id="b", name="x", status=Status.REFUSED)
+    assert layers.node_lines(LAYERS[0], nameless)[-1] == f"not read ({Status.REFUSED})"
+
+
+def test_an_unnamed_layer_is_a_mistake_not_a_blank_box() -> None:
+    made_up = Layer(key="weather", title="Weather", hint="")
+    with pytest.raises(KeyError):
+        layers.node_lines(made_up, Device(id="a", name="a", status=Status.READ))
+    with pytest.raises(KeyError):
+        layers.layer_by_key("weather")
+    assert layers.link_label(made_up, Link(a="a", b="b")) == ""
+
+
+def test_the_line_says_what_the_layer_is_about() -> None:
+    bundle = Link(a="a", b="b", a_port="1/1", b_port="1/2", bundle_id=10, tags=("spbm", "mlt"))
+    assert layers.link_label(LAYERS[0], bundle) == "1/1 - 1/2 (MLT 10)"
+    assert layers.link_label(LAYERS[1], bundle) == "spbm"
+    assert layers.link_label(LAYERS[0], Link(a="a", b="b", bundle_id=10)) == "MLT 10"
+
+    down = Link(a="a", b="b", tags=("spbm",), adjacency_state="INIT")
+    assert layers.link_label(LAYERS[1], down) == "spbm init"
+
+    many = Link(a="a", b="b", vrfs=("red", "green", "blue"))
+    assert layers.link_label(LAYERS[2], many) == "red, green…"
+
+
+def test_a_line_nobody_confirmed_is_drawn_as_a_guess() -> None:
+    """Dashed means "this is a hint, not a fact", and the plan says which."""
+    assert layers.link_style(Link(a="a", b="b", sources=(Source.ISIS,))) == ("#1f4e79", False)
+    assert layers.link_style(Link(a="a", b="b", sources=(Source.VIST,))) == ("#7030a0", False)
+    assert layers.link_style(Link(a="a", b="b", sources=(Source.LLDP,))) == ("#404040", False)
+    assert layers.link_style(Link(a="a", b="b"))[1] is True
+
+
+def test_a_speed_reads_the_way_an_engineer_says_it() -> None:
+    assert layers.speed_word(10000) == "10G"
+    assert layers.speed_word(2500) == "2500M"
+    assert layers.speed_word(None) == ""
+
+
+def test_every_layer_has_a_name_and_can_be_found_by_its_key() -> None:
+    assert [layer.key for layer in LAYERS] == layer_names()
+    for layer in LAYERS:
+        assert layers.layer_by_key(layer.key) is layer

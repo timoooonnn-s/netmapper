@@ -64,7 +64,7 @@ netmapper show gx-11-s72-p1            # one device, and why it is on the plan
 
 | File | For |
 |---|---|
-| `plan-all-<stamp>.html` | reading it: four layers, search, click a node for detail. One file, no CDN, no fetches |
+| `plan-all-<stamp>.html` | reading it: four layers, search, zoom and pan, click a node for detail. One file, no CDN, no fetches |
 | `plan-all-<stamp>.drawio` | **changing it**: plain XML, free offline editor, stable ids so two plans diff |
 | `plan-all-<layer>-<stamp>.svg` (`--svg`) | printing and pasting into a document. Zero script |
 | `run.json` | the snapshot. Stays here; `find` and `drift` read it |

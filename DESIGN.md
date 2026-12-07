@@ -109,7 +109,7 @@ files that need each other, because one of them will arrive without the other.
 
 | File | For |
 |---|---|
-| `plan-<site>-<stamp>.html` | reading it: the four layers, search, click for detail. Self-contained, no CDN, no fetches |
+| `plan-<site>-<stamp>.html` | reading it: the four layers, search, zoom and pan, click for detail. Self-contained, no CDN, no fetches |
 | `plan-<site>-<stamp>.drawio` | **changing it**: plain XML, free offline editor, stable ids so two plans diff |
 | `plan-<site>-<layer>-<stamp>.svg` | printing it, pasting it into a document, and the case where the notebook will not run local JavaScript. Zero script |
 | `plans/<stamp>/run.json` | the snapshot. Stays on the jump host; `find` and drift read it |
@@ -119,6 +119,13 @@ transient and saved nowhere - that is what keeps the HTML one file. Which means
 the generated layout has to be good and **identical run to run**: tiered,
 grouped per site and SPB area, ordered by name and nickname. Deterministic
 layout is a requirement, not a nicety.
+
+At estate size (0012) the layout answers to shape as well as to order: a tier
+wider than six boxes wraps onto another row, and the groups are arranged into
+whichever number of columns brings the page closest to a 4:3 canvas. The HTML
+zooms and pans over the result, because 170 devices scaled to fit a window is
+a shape rather than a plan, and the findings panel folds by rule, because one
+rule firing on thirty devices is one finding and thirty devices.
 
 `--anonymize` strips host names, addresses and serials, because a plan on a
 notebook is a plan that gets mailed on.
@@ -170,7 +177,7 @@ netmapper/
 │   ├── platforms/              # base.py, fabric_engine.py (boss, junos: 0011)
 │   ├── graph.py                # components, articulation points, bridges
 │   ├── site.py                 # grouping by name prefix and SPB area
-│   ├── layout.py               # tiered placement, deterministic, parallel links fanned out
+│   ├── layout.py               # tiered placement, deterministic, wrapped and fanned at scale
 │   ├── layers.py               # the four projections of section 4
 │   ├── locate.py               # find
 │   ├── drift.py
@@ -181,7 +188,7 @@ netmapper/
 │   └── render/                 # html.py, drawio.py, svg.py, term.py
 ├── tools/make-bundle.py        # the one-file zipapp for a jump host
 ├── docs/decisions/
-└── tests/                      # replayed captures, and a plan built by hand for the renderers
+└── tests/                      # replayed captures, a plan built by hand, and a 168-node estate
 ```
 
 The layout holds no manual positions: the HTML is one file and saves nothing

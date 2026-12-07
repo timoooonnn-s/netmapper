@@ -74,8 +74,7 @@ def _ssh_runner(layer: Any) -> Any:
         return layer.SshRunner
     except (AttributeError, ImportError) as exc:
         raise SessionLayerMissing(
-            f"the session layer offers no SshRunner: {exc}. "
-            f"Install it with: pip install '{EXTRA}'"
+            f"the session layer offers no SshRunner: {exc}. Install it with: pip install '{EXTRA}'"
         ) from exc
 
 

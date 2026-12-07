@@ -58,17 +58,6 @@ class Graph:
     def degree(self, node: str) -> int:
         return len(self._adjacent.get(node, ()))
 
-    def without(self, node: str) -> Graph:
-        other = Graph()
-        for current, neighbours in self._adjacent.items():
-            if current == node:
-                continue
-            other.add_node(current)
-            for neighbour in neighbours:
-                if neighbour != node:
-                    other.add_edge(current, neighbour)
-        return other
-
     # ------------------------------------------------------------- components
 
     def components(self) -> list[list[str]]:

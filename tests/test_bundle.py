@@ -9,6 +9,7 @@ question `cmp` can answer.
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 import types
@@ -84,3 +85,21 @@ def test_an_old_python_gets_a_sentence_and_not_a_traceback(built: Path) -> None:
     entry = zipfile.ZipFile(built).read("__main__.py").decode()
     assert "MINIMUM = (3, 11)" in entry
     assert entry.index("sys.exit(2)") < entry.index("from netmapper.cli import main")
+
+
+def test_python_dash_m_netmapper_works_from_a_checkout() -> None:
+    """The other way in: a copied folder with no entry point on the PATH.
+
+    Not everything on a jump host can be `pip install`ed, so `python -m
+    netmapper` has to be a real way to start it rather than an import error -
+    which is what a package without a `__main__` gives you.
+    """
+    done = subprocess.run(
+        [sys.executable, "-m", "netmapper", "--version"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+    )
+    assert done.returncode == 0
+    assert done.stdout.startswith("netmapper ")

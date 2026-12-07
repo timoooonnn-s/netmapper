@@ -192,3 +192,48 @@ def test_a_live_command_without_the_session_layer_says_what_to_install(plans: Pa
     if importlib.util.find_spec("show_session") is not None:  # pragma: no cover
         pytest.skip("the session layer is installed, so this path dials for real")
     assert run(["plan", SEED, "--no-prompt"], plans) == 2
+
+
+def test_show_with_no_device_is_the_whole_plan(
+    lab: Estate, plans: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The one-screen answer: every site, every device, the findings underneath."""
+    run(["plan", SEED], plans, lab)
+    capsys.readouterr()
+    assert run(["show"], plans) == 0
+    out = capsys.readouterr().out
+    assert "fe-01" in out
+    assert "fe-04" in out
+    assert "findings, worst first" in out
+
+
+# ------------------------------------------------------------------------ find
+
+
+def test_find_follows_the_stored_plan_to_a_live_switch(
+    lab: Estate, plans: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """0007 and 0022: the plan holds no MAC, so `find` dials for the answer.
+
+    That is the whole shape of the command - read the snapshot, log in to the
+    two or three switches the FDB points at, print where the thing is - and the
+    one assertion worth making about it is that it never sweeps the estate.
+    """
+    run(["plan", SEED], plans, lab)
+    lab.sessions.clear()
+    capsys.readouterr()
+
+    code = run(["find", "0c:e7:42:7f:01:01", "--no-dns"], plans, lab)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "fe-02" in out
+    assert len(lab.dialled) <= 3
+
+
+def test_find_says_where_it_looked_when_it_finds_nothing(
+    lab: Estate, plans: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(["plan", SEED], plans, lab)
+    capsys.readouterr()
+    assert run(["find", "00:11:22:33:44:55", "--no-dns"], plans, lab) == 1
+    assert "not found" in capsys.readouterr().out

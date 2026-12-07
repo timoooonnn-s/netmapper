@@ -126,6 +126,46 @@ def test_an_empty_store_says_so_rather_than_failing_oddly(tmp_path: Path) -> Non
         RunStore(tmp_path).load()
 
 
+def test_the_store_names_the_runs_it_has_when_the_reference_is_wrong(tmp_path: Path) -> None:
+    """A wrong run id is a typo, and the fix is the list of real ones."""
+    store = RunStore(tmp_path)
+    for run_id in ("2026-01-01T00-00-00", "2026-01-02T00-00-00"):
+        plan = _plan(_device("a", "sw-a"))
+        plan.run.run_id = run_id
+        store.save(plan)
+
+    with pytest.raises(StoreError) as raised:
+        store.load("2026-03")
+    assert "2026-01-01T00-00-00" in str(raised.value)
+
+    with pytest.raises(StoreError) as ambiguous:
+        store.resolve("2026-01")
+    assert "matches 2 runs" in str(ambiguous.value)
+
+    assert store.resolve("previous") == "2026-01-01T00-00-00"
+    assert store.previous_to("2026-01-01T00-00-00") is None
+
+
+def test_one_run_is_nothing_to_compare_against(tmp_path: Path) -> None:
+    store = RunStore(tmp_path)
+    plan = _plan(_device("a", "sw-a"))
+    store.save(plan)
+    with pytest.raises(StoreError) as raised:
+        store.resolve("previous")
+    assert "only one run" in str(raised.value)
+
+
+def test_a_snapshot_that_cannot_be_read_says_which_file(tmp_path: Path) -> None:
+    """Half a written file on a share is a real thing; a traceback is not an answer."""
+    store = RunStore(tmp_path)
+    plan = _plan(_device("a", "sw-a"))
+    directory = store.save(plan)
+    (directory / "run.json").write_text("{not json")
+    with pytest.raises(StoreError) as raised:
+        store.load()
+    assert "run.json" in str(raised.value)
+
+
 def test_a_site_name_is_safe_in_a_file_name() -> None:
     """These files land on a Windows share, where a colon is not a character."""
     assert safe_name("Frankfurt DC1 / core") == "frankfurt-dc1-core"
@@ -194,6 +234,70 @@ def test_without_a_password_and_without_a_prompt_it_stops(monkeypatch: pytest.Mo
         credentials("tsmith", ask=False)
 
 
+def test_a_password_is_asked_for_at_the_keyboard_and_never_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0021: the prompt is the only other way in, and an empty answer is a stop."""
+    monkeypatch.delenv("NETMAPPER_PASSWORD", raising=False)
+    monkeypatch.setattr("netmapper.config.getpass.getpass", lambda prompt: "typed")
+    assert credentials("tsmith").password == "typed"
+
+    monkeypatch.setattr("netmapper.config.getpass.getpass", lambda prompt: "")
+    with pytest.raises(ConfigError):
+        credentials("tsmith")
+
+
+def test_a_config_file_is_found_in_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`netmapper plan` in a directory with a netmapper.toml uses it, unasked."""
+    (tmp_path / "netmapper.toml").write_text('seed = "sw-1"\n')
+    monkeypatch.chdir(tmp_path)
+    assert load().seed == "sw-1"
+
+
+def test_no_config_file_anywhere_is_not_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("netmapper.config.USER_FILE", tmp_path / "nowhere.toml")
+    assert load().seed == ""
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("seed = 7\n", "must be a string"),
+        ("workers = 0\n", "whole number"),
+        ("workers = true\n", "whole number"),
+        ("pace = -1\n", "at least 0"),
+        ('site = "Frankfurt"\n', "list of tables"),
+        ('[[site]]\npatterns = ["gx-*"]\n', "needs a name"),
+        ('[[site]]\nname = "F"\npatterns = "gx-*"\n', "list of strings"),
+        ('seed = "sw-1"\nworkers = \n', "cannot read"),
+    ],
+)
+def test_a_bad_config_file_says_what_is_wrong_with_it(
+    tmp_path: Path, body: str, expected: str
+) -> None:
+    """The message is the point: the person has to be able to fix the file."""
+    path = tmp_path / "netmapper.toml"
+    path.write_text(body)
+    with pytest.raises(ConfigError) as raised:
+        load(path)
+    assert expected in str(raised.value)
+
+
+def test_the_command_line_wins_but_an_empty_value_does_not(tmp_path: Path) -> None:
+    """`--workers 8` overrides the file; an unset flag leaves the file alone."""
+    path = tmp_path / "netmapper.toml"
+    path.write_text('seed = "sw-1"\nworkers = 6\n')
+    config = load(path)
+    assert config.with_overrides(workers=8, seed="").workers == 8
+    assert config.with_overrides(workers=8, seed="").seed == "sw-1"
+    assert config.with_overrides(workers=0).workers == 6
+
+
 # ------------------------------------------------------------- site and layout
 
 
@@ -238,13 +342,32 @@ def test_the_same_plan_lands_in_the_same_pixels() -> None:
     assert first.boxes == second.boxes
 
 
-def test_a_device_nobody_read_sits_at_the_bottom_of_its_group() -> None:
+def test_a_device_with_no_role_at_all_sits_at_the_bottom_of_its_group() -> None:
+    """Something another switch mentioned, that nobody has ever logged in to."""
     devices = {
         "a": _device("a", "gx-11-s72-p1", role=Role.BCB),
         "b": Device(id="b", name="gx-11-s72-p2", status=Status.UNREACHABLE),
     }
     geometry = arrange(devices, place(devices))
     assert geometry.boxes["b"].y > geometry.boxes["a"].y
+
+
+def test_a_core_we_could_not_read_is_still_drawn_as_a_core() -> None:
+    """Position is the topology (0015); the dashed outline is what we could read.
+
+    A dead BCB put in a row of its own lands underneath the access switches
+    that hang off it, and takes half of a vIST pair with it.
+    """
+    devices = {
+        "a": _device("a", "gx-11-c01", role=Role.BCB, vist_peer="b"),
+        "b": Device(
+            id="b", name="gx-11-c02", role=Role.BCB, status=Status.UNREACHABLE, vist_peer="a"
+        ),
+        "c": _device("c", "gx-11-s01", role=Role.ACCESS),
+    }
+    geometry = arrange(devices, place(devices))
+    assert geometry.boxes["a"].y == geometry.boxes["b"].y
+    assert geometry.boxes["c"].y > geometry.boxes["a"].y
 
 
 def test_a_vist_pair_is_drawn_side_by_side() -> None:
@@ -294,3 +417,46 @@ def test_an_unknown_prefix_stays_blank_rather_than_guessing() -> None:
 
 def test_nonsense_is_not_a_vendor() -> None:
     assert not oui.lookup("not a mac").known
+
+
+def test_what_the_address_itself_says_needs_no_table() -> None:
+    """The second nibble is a fact about the address, and often the whole answer."""
+    multicast = oui.lookup("01:00:5e:00:00:01")
+    assert multicast.multicast
+    assert "not a device" in multicast.describe()
+
+    local = oui.lookup("02:42:ac:11:00:02")  # a container bridge
+    assert local.describe() == "locally administered"
+    assert local.known
+
+
+def test_a_vendor_and_a_locally_administered_bit_are_both_said() -> None:
+    origin = oui.Origin(vendor="Extreme Networks", locally_administered=True)
+    assert origin.describe() == "Extreme Networks (locally administered)"
+    assert oui.Origin(vendor="Extreme Networks").describe() == "Extreme Networks"
+    assert not oui.Origin().known
+
+
+def test_an_ieee_csv_export_is_read_when_one_is_configured(tmp_path: Path) -> None:
+    """0014 and the no-outbound rule: a human downloads it, netmapper only reads it."""
+    path = tmp_path / "oui.csv"
+    path.write_text(
+        "Registry,Assignment,Organization Name,Organization Address\n"
+        "MA-L,AABBCC,Example Industries,Somewhere\n"
+    )
+    assert oui.lookup("aa:bb:cc:00:00:01", path).vendor == "Example Industries"
+
+
+def test_an_ieee_txt_export_is_read_too(tmp_path: Path) -> None:
+    path = tmp_path / "oui.txt"
+    path.write_text("AA-BB-CD   (hex)\t\tExample Industries GmbH\n\nnot a line\n")
+    assert oui.lookup("aa:bb:cd:00:00:01", path).vendor == "Example Industries GmbH"
+
+
+def test_a_configured_file_that_is_not_there_falls_back_rather_than_failing(
+    tmp_path: Path,
+) -> None:
+    """A plan does not fail over a vendor label, so a missing table is a blank one."""
+    missing = tmp_path / "nowhere.csv"
+    assert oui.lookup("00:04:96:12:34:56", missing).vendor  # the shipped table still answers
+    assert oui.lookup("aa:bb:ce:00:00:01", missing).vendor == ""

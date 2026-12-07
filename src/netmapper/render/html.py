@@ -11,9 +11,10 @@ computed once, in `layout`, for all three renderers.
 
 What the script does is small on purpose, because a `.html` from a share is
 exactly where a strict policy stops JavaScript: switch layer, filter by name,
-show a device's detail, and drag a box about. If none of it runs the picture is
-still there, still readable, still the default layer - and the `.svg` output is
-the answer for the notebook where that happens (0019).
+show a device's detail, zoom and move about, and drag a box. If none of it runs
+the picture is still there, still readable, still the default layer, still
+scaled to the pane by CSS alone - and the `.svg` output is the answer for the
+notebook where that happens (0019).
 
 Dragging is transient and saved nowhere. That is what keeps this one file, and
 why the `.drawio` is the editable artifact.
@@ -28,7 +29,7 @@ from xml.sax.saxutils import escape
 
 from ..layers import DEFAULT_LAYER, LAYERS, link_label, node_lines, speed_word
 from ..layout import Geometry, link_ends
-from ..model import Device, Plan, Port
+from ..model import Device, Plan, Port, Status
 from ..site import Placement
 from . import svg
 
@@ -99,8 +100,11 @@ def render(
 
 
 def _header(plan: Plan, heading: str) -> list[str]:
-    counts = plan.run.counts
-    unread = sum(counts.get(key, 0) for key in ("unreachable", "refused", "failed", "seen"))
+    # Counted off the devices, not off `run.counts`: the counts are what the
+    # run reported about itself, and a plan assembled any other way - merged,
+    # anonymised, loaded from a file - would otherwise claim every device was
+    # read while the picture below it shows dashed boxes (0005).
+    unread = sum(1 for device in plan.devices.values() if device.status is not Status.READ)
     facts = [
         f"{len(plan.devices)} devices",
         f"{len(plan.links)} links",
@@ -118,9 +122,28 @@ def _header(plan: Plan, heading: str) -> list[str]:
         "<header>",
         f'<div class="titles"><h1>{escape(heading)}</h1><p>{escape("   ".join(facts))}</p></div>',
         f'<div class="layers">{buttons}</div>',
+        *_zoom_controls(),
         '<input id="search" type="search" placeholder="find a device by name, '
         'address or nickname" autocomplete="off">',
         "</header>",
+    ]
+
+
+def _zoom_controls() -> list[str]:
+    """Smaller, bigger, back to the whole page.
+
+    A 170-device plan is four thousand pixels wide (0012). Scaled to a pane it
+    is a shape, not a plan - the labels are the plan - so the picture has to be
+    able to get bigger than the window it is in, and the window has to be able
+    to move over it.
+    """
+    return [
+        '<div class="zoom">',
+        '<button class="zoom" id="zoom-out" title="smaller">&minus;</button>',
+        '<span id="zoom-level">fit</span>',
+        '<button class="zoom" id="zoom-in" title="bigger">+</button>',
+        '<button class="zoom" id="zoom-fit" title="the whole plan in the pane">fit</button>',
+        "</div>",
     ]
 
 
@@ -129,7 +152,9 @@ def _side_panel(plan: Plan) -> list[str]:
     return [
         '<aside id="side">',
         '<section id="detail"><p class="hint">Click a device for its detail. '
-        "Drag one to move it - that is not saved anywhere, by design.</p></section>",
+        "Drag one to move it - that is not saved anywhere, by design. "
+        "Drag the background to move about the plan; ctrl and the wheel, or the "
+        "buttons above, to zoom.</p></section>",
         f'<section id="findings"><h2>Findings ({len(plan.findings)}'
         f"{f', {criticals} critical' if criticals else ''})</h2>"
         '<ul id="finding-list"></ul></section>',
@@ -276,14 +301,17 @@ background:var(--panel);border-bottom:1px solid var(--line)}
 header h1{margin:0;font-size:17px}
 header p{margin:2px 0 0;color:var(--dim);font-size:12px;white-space:pre}
 .titles{margin-right:auto}
-.layers{display:flex;gap:6px}
-button.layer{font:inherit;font-size:13px;padding:5px 12px;border:1px solid var(--line);
+.layers,.zoom{display:flex;gap:6px;align-items:center}
+button.layer,button.zoom{font:inherit;font-size:13px;padding:5px 12px;border:1px solid var(--line);
 background:#fff;border-radius:999px;cursor:pointer}
+button.zoom{padding:5px 10px;min-width:34px}
 button.layer[aria-pressed=true]{background:var(--ink);color:#fff;border-color:var(--ink)}
+#zoom-level{color:var(--dim);font-size:12px;min-width:3.6em;text-align:center}
 #search{font:inherit;padding:6px 10px;border:1px solid var(--line);
 border-radius:6px;min-width:260px}
 main{display:flex;align-items:stretch;height:calc(100vh - 62px)}
 #canvas{flex:1;overflow:auto;background:#fff}
+#canvas.panning{cursor:grabbing}
 #plan-svg{display:block;width:100%;height:auto;min-width:720px}
 aside{width:360px;flex:none;border-left:1px solid var(--line);background:var(--panel);
 overflow:auto;padding:14px 16px}
@@ -300,6 +328,13 @@ cursor:pointer;font-size:13px}
 #finding-list li.critical{border-left-color:var(--critical)}
 #finding-list li.warning{border-left-color:var(--warning)}
 #finding-list li span{display:block;color:var(--dim);font-size:12px}
+#finding-list li.folded{cursor:default}
+#finding-list button.fold{display:block;width:100%;font:inherit;font-size:13px;text-align:left;
+background:none;border:0;padding:0;color:inherit;cursor:pointer}
+#finding-list button.fold strong::after{content:' \\25be';color:var(--dim)}
+#finding-list button.fold[aria-expanded=true] strong::after{content:' \\25b4'}
+#finding-list ul.inner{list-style:none;margin:5px 0 0;padding:0}
+#finding-list ul.inner li{border-left:0;padding:3px 0;margin:0;cursor:pointer}
 footer{margin-top:18px;padding-top:10px;border-top:1px solid var(--line);
 color:var(--dim);font-size:11px;white-space:pre-wrap}
 .l{display:none}
@@ -311,7 +346,14 @@ g.device rect{transition:none}
 g.device.dim{opacity:.22}
 g.device.picked rect.node{stroke:#202124;stroke-width:3}
 g.link.dim{opacity:.12}
-@media print{header .layers,#search,aside{display:none}main{height:auto}#canvas{overflow:visible}}
+/* A narrow window is a flex row with a 360px panel in it, which leaves the
+   picture nothing at all - the plan vanishes and the panel is the page. Below
+   that width the two stack instead, picture first. */
+@media (max-width:900px){main{flex-direction:column;height:auto}
+#canvas{height:70vh;flex:none}
+aside{width:auto;border-left:0;border-top:1px solid var(--line)}}
+@media print{header .layers,header .zoom,#search,aside{display:none}main{height:auto}
+#canvas{overflow:visible}#plan-svg{width:100%!important;min-width:0!important}}
 """
 
 _SCRIPT = """
@@ -401,17 +443,64 @@ document.getElementById('search').addEventListener('input', function (event) {
   });
 });
 
-/* findings, worst first; clicking one shows the device it is about */
+/* findings, worst first, one line per rule.
+   At estate scale a rule fires on thirty devices, and thirty lines that differ
+   only in a host name is a wall nobody reads - the panel stops being the list
+   of what is wrong (0013). So a rule that fired more than once is one line with
+   its count and its advice, opened to see which devices. Clicking any device's
+   line shows that device. */
 var list = document.getElementById('finding-list');
+var groups = [];
+var byRule = {};
 plan.findings.forEach(function (finding) {
-  var item = document.createElement('li');
-  item.className = finding.severity;
-  item.appendChild(text('strong', finding.title));
-  if (finding.evidence) { item.appendChild(text('span', finding.evidence)); }
-  if (finding.advice) { item.appendChild(text('span', finding.advice)); }
-  if (finding.devices.length) {
-    item.addEventListener('click', function () { show(finding.devices[0]); });
+  var key = finding.rule + '|' + finding.severity;
+  if (!byRule[key]) {
+    byRule[key] = { rule: finding.rule, severity: finding.severity, items: [] };
+    groups.push(byRule[key]);
   }
+  byRule[key].items.push(finding);
+});
+
+function findingLine(parent, finding, withAdvice) {
+  parent.appendChild(text('strong', finding.title));
+  if (finding.evidence) { parent.appendChild(text('span', finding.evidence)); }
+  if (withAdvice && finding.advice) { parent.appendChild(text('span', finding.advice)); }
+  if (finding.devices.length) {
+    parent.addEventListener('click', function () { show(finding.devices[0]); });
+  }
+}
+
+groups.forEach(function (group) {
+  var item = document.createElement('li');
+  item.className = group.severity;
+  if (group.items.length === 1) {
+    findingLine(item, group.items[0], true);
+    list.appendChild(item);
+    return;
+  }
+  item.className += ' folded';
+  var head = document.createElement('button');
+  head.className = 'fold';
+  head.type = 'button';
+  head.setAttribute('aria-expanded', 'false');
+  head.appendChild(text('strong',
+    group.items.length + ' x ' + group.rule.replace(/-/g, ' ')));
+  if (group.items[0].advice) { head.appendChild(text('span', group.items[0].advice)); }
+  var inner = document.createElement('ul');
+  inner.className = 'inner';
+  inner.hidden = true;
+  group.items.forEach(function (finding) {
+    var row = document.createElement('li');
+    findingLine(row, finding, false);
+    inner.appendChild(row);
+  });
+  head.addEventListener('click', function () {
+    var opening = inner.hidden;
+    inner.hidden = !opening;
+    head.setAttribute('aria-expanded', String(opening));
+  });
+  item.appendChild(head);
+  item.appendChild(inner);
   list.appendChild(item);
 });
 
@@ -495,4 +584,105 @@ svg.addEventListener('pointermove', function (event) {
 });
 svg.addEventListener('pointerup', function () { held = null; });
 svg.addEventListener('pointercancel', function () { held = null; });
+
+/* zoom and pan, because at estate scale the plan is bigger than the pane.
+   Zoom sets the SVG's own width, so the vectors are re-drawn rather than
+   magnified: the labels stay sharp at 400%, and the header, the panel and the
+   scrollbars are untouched. `fit` - the whole plan in the pane - stays the
+   default, and nothing here is saved (0019). */
+var canvas = document.getElementById('canvas');
+var view = svg.viewBox.baseVal;
+var readout = document.getElementById('zoom-level');
+var STEPS = [0.2, 0.25, 0.33, 0.5, 0.67, 0.8, 1, 1.25, 1.5, 2, 3, 4];
+var zoom = 0;  /* 0 means fit: the factor follows the pane */
+
+function fitFactor() {
+  return view && view.width ? canvas.clientWidth / view.width : 1;
+}
+
+function factor() {
+  return zoom || fitFactor();
+}
+
+function applyZoom(next, at) {
+  var before = factor();
+  var point = at || { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2 };
+  var held_at = {
+    x: (canvas.scrollLeft + point.x) / before,
+    y: (canvas.scrollTop + point.y) / before
+  };
+  zoom = next;
+  if (!zoom) {
+    svg.style.width = '';
+    svg.style.minWidth = '';
+    readout.textContent = 'fit';
+  } else {
+    svg.style.width = (view.width * zoom).toFixed(0) + 'px';
+    svg.style.minWidth = '0';
+    readout.textContent = Math.round(zoom * 100) + '%';
+  }
+  var after = factor();
+  canvas.scrollLeft = held_at.x * after - point.x;
+  canvas.scrollTop = held_at.y * after - point.y;
+}
+
+function stepZoom(direction) {
+  var now = factor();
+  var next = direction > 0 ? STEPS[STEPS.length - 1] : STEPS[0];
+  if (direction > 0) {
+    for (var i = 0; i < STEPS.length; i++) {
+      if (STEPS[i] > now + 0.001) { next = STEPS[i]; break; }
+    }
+  } else {
+    for (var j = STEPS.length - 1; j >= 0; j--) {
+      if (STEPS[j] < now - 0.001) { next = STEPS[j]; break; }
+    }
+  }
+  applyZoom(next);
+}
+
+document.getElementById('zoom-in').addEventListener('click', function () { stepZoom(1); });
+document.getElementById('zoom-out').addEventListener('click', function () { stepZoom(-1); });
+document.getElementById('zoom-fit').addEventListener('click', function () { applyZoom(0); });
+
+canvas.addEventListener('wheel', function (event) {
+  if (!event.ctrlKey && !event.metaKey) { return; }
+  event.preventDefault();
+  var box = canvas.getBoundingClientRect();
+  var scaled = factor() * (event.deltaY < 0 ? 1.1 : 1 / 1.1);
+  var next = Math.min(STEPS[STEPS.length - 1], Math.max(STEPS[0], scaled));
+  applyZoom(next, { x: event.clientX - box.left, y: event.clientY - box.top });
+}, { passive: false });
+
+document.addEventListener('keydown', function (event) {
+  if (event.target && event.target.id === 'search') { return; }
+  if (event.key === '+' || event.key === '=') { stepZoom(1); }
+  else if (event.key === '-' || event.key === '_') { stepZoom(-1); }
+  else if (event.key === '0') { applyZoom(0); }
+});
+
+/* dragging the background moves the window over the plan. A device under the
+   pointer is a box to drag, not a handle on the page, so it is left alone. */
+var panning = null;
+canvas.addEventListener('pointerdown', function (event) {
+  if (event.pointerType === 'touch') { return; }  /* the browser scrolls touch itself */
+  if (event.target.closest && event.target.closest('g.device')) { return; }
+  panning = {
+    x: event.clientX, y: event.clientY,
+    left: canvas.scrollLeft, top: canvas.scrollTop
+  };
+  canvas.setPointerCapture(event.pointerId);
+  canvas.classList.add('panning');
+});
+canvas.addEventListener('pointermove', function (event) {
+  if (!panning) { return; }
+  canvas.scrollLeft = panning.left - (event.clientX - panning.x);
+  canvas.scrollTop = panning.top - (event.clientY - panning.y);
+});
+function stopPanning() {
+  panning = null;
+  canvas.classList.remove('panning');
+}
+canvas.addEventListener('pointerup', stopPanning);
+canvas.addEventListener('pointercancel', stopPanning);
 """

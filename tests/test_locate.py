@@ -14,7 +14,7 @@ from conftest import Estate
 
 from netmapper.collect import Discovery
 from netmapper.locate import Locator
-from netmapper.model import Plan
+from netmapper.model import Device, Plan, RunInfo, Status
 
 LAB = {
     "10.99.0.11": "fe-9.4-gns3-lab6-fe-01",
@@ -95,3 +95,58 @@ def test_find_does_not_write_to_the_plan(plan: Plan, lab: Estate) -> None:
     before = {device.id: list(device.problems) for device in plan.devices.values()}
     Locator(plan=plan, dialler=lab).find(FE02_INTERFACE_MAC)
     assert {device.id: device.problems for device in plan.devices.values()} == before
+
+
+# ------------------------------------------------------- the L2 VSN (I-SID) FDB
+
+
+ISID_CAPTURE = "doc-derived-9.x"
+LOCAL_MAC = "00:50:79:66:68:01"  # learned on Port-1/2, I-SID 30100
+REMOTE_MAC = "00:50:79:66:68:02"  # NON-LOCAL, dest-sysname node-b
+
+
+def _two_node_fabric() -> Plan:
+    """Two BEBs in one I-SID. Only node-a has a capture behind it."""
+    node_a = Device(
+        id="0000.0000.0001",
+        name="node-a",
+        mgmt_address="10.1.1.1",
+        status=Status.READ,
+        isids=(30100, 30200),
+    )
+    node_b = Device(
+        id="0000.0000.0002",
+        name="node-b",
+        mgmt_address="10.1.1.2",
+        status=Status.READ,
+    )
+    return Plan(
+        run=RunInfo(run_id="2026-01-01T00-00-00", started="", seed="10.1.1.1"),
+        devices={node_a.id: node_a, node_b.id: node_b},
+    )
+
+
+def test_a_mac_in_an_isid_is_found_on_the_port_it_is_on(estate: BuildEstate) -> None:
+    """The L2 VSN table, which is where a fabric keeps the MACs the VLAN table does not."""
+    dialler = estate({"10.1.1.1": ISID_CAPTURE})
+    answer = Locator(plan=_two_node_fabric(), dialler=dialler).find(LOCAL_MAC)
+    assert answer.found
+    best = answer.best
+    assert best is not None
+    assert best.device_label == "node-a"
+    assert best.port == "1/2"
+    assert best.isid == 30100
+    assert any("I-SID 30100" in note for note in answer.notes)
+
+
+def test_an_isid_entry_that_points_elsewhere_names_the_node_it_points_at(
+    estate: BuildEstate,
+) -> None:
+    """NON-LOCAL with a dest-sysname is the fabric saying "not me, him" (0008)."""
+    dialler = estate({"10.1.1.1": ISID_CAPTURE})
+    answer = Locator(plan=_two_node_fabric(), dialler=dialler).find(REMOTE_MAC)
+    assert answer.asked[0] == "node-a"
+    assert any("behind node-b" in note for note in answer.notes)
+    sighting = answer.sightings[0]
+    assert sighting.via_tunnel == "node-b"
+    assert not sighting.learned_locally

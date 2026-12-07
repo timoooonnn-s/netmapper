@@ -2,10 +2,37 @@
 
 Everything else was decided and written. These are the ones that are not the
 code's to make: they need a person who knows the estate, the other tools, or
-what this is for. Each says what I did in the meantime, so nothing is blocked
-waiting for an answer.
+what this is for. Each says what I did in the meantime; only question 0 blocks
+anything.
 
 Ordered by how much is riding on them.
+
+---
+
+## 0. `../show-session` is gone from this machine. Blocking.
+
+**What I found.** On 7 December, after its first commit, the whole
+`/Users/admin/dev/work/show-session` directory stopped existing - checkout, git
+history and all. `pip` still lists it as an editable install pointing at that
+path, which is how a deleted directory and a working `import` can both be true
+for a while; a fresh environment cannot install netmapper at all, because
+`pyproject.toml` requires `show-session>=0.1,<0.2` and it is on no index.
+
+**What it costs right now.** netmapper's own 234 tests still pass - every one of
+them replays captures through the `Dialler` contract, so none needs the session
+layer. What is broken is everything live: `pip install -e '.[live]'`, the four
+bundle tests (they now skip with "show_session is not available"), and any run
+that actually dials a switch.
+
+**What I did in the meantime.** Nothing destructive, and nothing speculative. I
+did not recreate it from memory: a session layer that only half matches the one
+that was reviewed and committed is worse than none.
+
+**What I need from you.** Did you delete it on purpose - moved, renamed, or the
+whole idea dropped (see question 1, which asks whether the name survives)? If it
+was not deliberate, say so and I will rebuild it: the sources and the 179 tests
+are recoverable from this project's session transcripts, which still hold the
+file contents as they were written.
 
 ---
 

@@ -11,7 +11,8 @@ Three nested arrangements, each fully ordered:
    right, top to bottom, in sorted key order.
 2. **Tiers inside a group** - backbone core at the top, then backbone edge,
    routers, access switches, and last the devices that were only ever seen by
-   somebody else. The network's own hierarchy, drawn as the page's hierarchy.
+   somebody else and have no role yet. The network's own hierarchy, drawn as
+   the page's hierarchy - a device we could not read keeps its place in it.
 3. **Boxes inside a tier** - vIST partners next to each other, then by name.
 
 Nothing random, nothing iterative, no dependence on dictionary order. The same
@@ -41,6 +42,13 @@ MARGIN = 40
 # Top to bottom. The order is the network's hierarchy, so the page reads the way
 # an engineer draws it on a whiteboard: core at the top, edge below it.
 TIER_ORDER: tuple[Role, ...] = (Role.BCB, Role.BEB, Role.ROUTER, Role.ACCESS, Role.UNKNOWN)
+
+# How many boxes a drawn row holds before the tier wraps onto another row, and
+# the page shape the groups are arranged towards (4:3 is close enough to a
+# screen and to a sheet of paper that both are legible).
+TIER_WRAP = 6
+TARGET_ASPECT = 1.4
+MAX_COLUMNS = 6
 
 
 @dataclass(frozen=True)
@@ -88,8 +96,19 @@ class Geometry:
 
 
 def _tier_of(device: Device) -> int:
-    """Which row inside its group. A device nobody logged into sits at the bottom."""
-    if device.status is not Status.READ:
+    """Which row inside its group: the device's role, whoever managed to read it.
+
+    Status deliberately does not decide this. A dead core is still a core, and
+    an estate run has a few: drawing them in a row of their own at the bottom
+    puts a BCB underneath the access switches that hang off it, and splits a
+    vIST pair across the group when only one half answered. The box is already
+    drawn dashed - position is for the topology (0015), colour and outline are
+    for what we could read (0005).
+
+    What does land in the extra bottom row is a device with no role at all:
+    something another switch mentioned and nobody has ever logged in to.
+    """
+    if device.role is Role.UNKNOWN and device.status is not Status.READ:
         return len(TIER_ORDER)
     try:
         return TIER_ORDER.index(device.role)
@@ -109,30 +128,91 @@ def _order_key(device: Device) -> tuple[str, str]:
 
 
 def _tiers(devices: list[Device]) -> list[list[Device]]:
-    rows: dict[int, list[Device]] = {}
+    """The group's devices as drawn rows, top to bottom.
+
+    One tier is one level of the network's hierarchy, but at estate scale a tier
+    is not one row: a site with thirty access switches laid in a single line is
+    five thousand pixels of group nobody can read. A wide tier is wrapped into
+    several rows, which keeps a group close to square and the page close to a
+    shape that fits on a screen (0012).
+    """
+    by_tier: dict[int, list[Device]] = {}
     for device in devices:
-        rows.setdefault(_tier_of(device), []).append(device)
-    return [sorted(rows[index], key=_order_key) for index in sorted(rows)]
+        by_tier.setdefault(_tier_of(device), []).append(device)
+
+    rows: list[list[Device]] = []
+    for index in sorted(by_tier):
+        rows.extend(_wrap(sorted(by_tier[index], key=_order_key)))
+    return rows
 
 
-def _group_size(tiers: list[list[Device]]) -> tuple[float, float]:
-    widest = max((len(tier) for tier in tiers), default=1)
+def _wrap(tier: list[Device]) -> list[list[Device]]:
+    """One tier as rows of at most `TIER_WRAP`, without splitting a vIST pair.
+
+    The pair is the one adjacency the order exists to produce (`_order_key`), so
+    a row break that lands between two partners is moved by one box rather than
+    putting an SMLT pair on two lines.
+    """
+    rows: list[list[Device]] = []
+    rest = tier
+    while rest:
+        take = min(TIER_WRAP, len(rest))
+        if 1 < take < len(rest) and _pairing(rest[take - 1]) == _pairing(rest[take]):
+            take -= 1
+        rows.append(rest[:take])
+        rest = rest[take:]
+    return rows or [[]]
+
+
+def _pairing(device: Device) -> str:
+    return min(device.id, device.vist_peer) if device.vist_peer else ""
+
+
+def _group_size(rows: list[list[Device]]) -> tuple[float, float]:
+    widest = max((len(row) for row in rows), default=1)
     width = widest * NODE_WIDTH + max(0, widest - 1) * GAP_X + 2 * GROUP_PADDING
     height = (
-        GROUP_HEADER + len(tiers) * NODE_HEIGHT + max(0, len(tiers) - 1) * GAP_Y + 2 * GROUP_PADDING
+        GROUP_HEADER + len(rows) * NODE_HEIGHT + max(0, len(rows) - 1) * GAP_Y + 2 * GROUP_PADDING
     )
     return (width, height)
 
 
-def _columns(count: int) -> int:
-    """How many groups per row. Wide enough to use the page, not so wide it scrolls."""
-    if count <= 1:
+def _columns(sizes: list[tuple[float, float]]) -> int:
+    """How many groups per row: whichever count comes closest to a page shape.
+
+    Groups differ wildly in size - a two-switch site and a forty-switch campus
+    are both one group - so a fixed table of counts produces a canvas six times
+    wider than it is tall, which prints on nothing and reads on no screen. This
+    tries each count and keeps the one whose canvas is nearest `TARGET_ASPECT`,
+    the fewest columns winning a tie, because fewer columns means fewer groups
+    side by side and shorter lines between them.
+    """
+    if len(sizes) <= 1:
         return 1
-    if count <= 4:
-        return 2
-    if count <= 9:
-        return 3
-    return 4
+    best, best_miss = 1, None
+    for columns in range(1, min(len(sizes), MAX_COLUMNS) + 1):
+        width, height = _canvas(sizes, columns)
+        miss = abs((width / height if height else 0) - TARGET_ASPECT)
+        if best_miss is None or miss < best_miss:
+            best, best_miss = columns, miss
+    return best
+
+
+def _canvas(sizes: list[tuple[float, float]], columns: int) -> tuple[float, float]:
+    """How big the page would be with `columns` groups per row."""
+    widths = [0.0] * columns
+    heights: list[float] = []
+    for index, (width, height) in enumerate(sizes):
+        column = index % columns
+        widths[column] = max(widths[column], width)
+        if column == 0:
+            heights.append(height)
+        else:
+            heights[-1] = max(heights[-1], height)
+    return (
+        MARGIN + sum(widths) + (columns - 1) * GROUP_GAP + MARGIN,
+        MARGIN + sum(heights) + (len(heights) - 1) * GROUP_GAP + MARGIN,
+    )
 
 
 def arrange(devices: dict[str, Device], placement: Placement) -> Geometry:
@@ -142,13 +222,13 @@ def arrange(devices: dict[str, Device], placement: Placement) -> Geometry:
         members = [devices[device_id] for device_id in group.members if device_id in devices]
         if not members:
             continue
-        tiers = _tiers(members)
-        laid_out.append((group, tiers, _group_size(tiers)))
+        rows = _tiers(members)
+        laid_out.append((group, rows, _group_size(rows)))
 
     if not laid_out:
         return Geometry(width=2 * MARGIN, height=2 * MARGIN)
 
-    columns = _columns(len(laid_out))
+    columns = _columns([size for _, _, size in laid_out])
     row_heights: list[float] = []
     column_widths = [0.0] * columns
     for index, (_, _rows, (width, height)) in enumerate(laid_out):

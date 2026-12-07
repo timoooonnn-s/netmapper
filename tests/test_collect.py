@@ -226,3 +226,46 @@ def test_without_expansion_only_the_fabric_is_dialled(lab: Estate) -> None:
 )
 def test_only_bridges_and_routers_are_worth_a_login(capabilities: str, gear: bool) -> None:
     assert _is_network_gear(capabilities) is gear
+
+
+# --------------------------------------------------------------------- scope
+
+
+def _scope_findings(plan: Plan) -> list[str]:
+    return [finding.title for finding in plan.findings if finding.rule == "out-of-scope"]
+
+
+def test_a_hop_limit_keeps_devices_on_the_plan_and_off_the_dialling_list(
+    lab: Estate,
+) -> None:
+    """0012: a limit is a flag, not a cap, and what it left out is on the plan.
+
+    A device outside the scope is still a node - its neighbours named it - so
+    what the scope changes is who gets logged in to, and why is a finding
+    rather than a silence.
+    """
+    plan = discover(lab, max_hops=0)
+    assert lab.dialled == [SEED]
+    assert len(plan.devices) == 4  # the roster is one login, scope or no scope
+    assert plan.devices[FE02].status is not Status.READ
+    assert any("more than 0 hop(s) out" in title for title in _scope_findings(plan))
+
+
+def test_only_the_named_sites_are_read(lab: Estate) -> None:
+    """`--site` is how a person reads one campus out of an estate."""
+    plan = discover(lab, sites=("nowhere",))
+    assert lab.dialled == [SEED]
+    assert any("it is at site" in title for title in _scope_findings(plan))
+
+
+def test_an_area_filter_does_not_exclude_what_it_cannot_classify(lab: Estate) -> None:
+    """A device with no area is not in the wrong area; it is unclassified.
+
+    Dropping it would be the scope quietly deciding something the switch never
+    said - so an empty area passes every area filter, and the only devices an
+    `--area` keeps out are the ones that named a different one.
+    """
+    plan = discover(lab, areas=("49.9999",))
+    assert sorted(lab.dialled) == sorted(LAB)
+    assert len(plan.read_devices()) == 4
+    assert not _scope_findings(plan)

@@ -65,15 +65,16 @@ def _layer() -> Any:
 def _ssh_runner(layer: Any) -> Any:
     """`show_session.SshRunner`, which is the half that needs netmiko.
 
-    show-session resolves it lazily so that importing the library costs nothing,
-    which means a missing SSH stack surfaces here rather than at import - and
-    `[ssh]` is exactly the extra that fixes it.
+    The session layer imports netmiko inside the connect itself, so an installed
+    core with no SSH stack fails at the first dial as a `ConnectionFailed` whose
+    message names the extra - which `open` turns into a `DialFailed` like any
+    other. This branch is for a layer that cannot produce the class at all.
     """
     try:
         return layer.SshRunner
-    except ImportError as exc:  # the core is installed, the SSH stack is not
+    except (AttributeError, ImportError) as exc:
         raise SessionLayerMissing(
-            f"the session layer is installed but has no SSH stack: {exc}. "
+            f"the session layer offers no SshRunner: {exc}. "
             f"Install it with: pip install '{EXTRA}'"
         ) from exc
 

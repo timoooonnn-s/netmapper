@@ -34,16 +34,20 @@ I made two small changes inside show-session while wiring it up:
 is a type rather than a string to match on; and `repr=False` on the two password
 fields, which were being printed by the dataclass repr.
 
-**What I need from you.** That repository has **no commits at all** and an empty
-`tests/` directory - 1,500 lines of unversioned work. Three things follow:
+**Since then**, on your word: show-session has its first commit and a test
+suite - 179 tests, no device and no network in any of them, ruff and mypy
+`--strict` clean. The guard has the most of it: every verb that reads on one
+platform and writes on another is pinned as refused on all of them.
 
-- May I commit it, and may I write its test suite? Until it is versioned,
-  netmapper depends on something that could change under it with no history.
-- Is the name settled? Its 0001 says "renaming is cheap until the first tool
+**What I still need from you.**
+
+- **Is the name settled?** Its 0001 says "renaming is cheap until the first tool
   depends on it, so this is the user's to veto" - and netmapper is now that
-  first tool.
-- Who migrates switch-migrator and pre-migration-checker onto it? That is the
-  point of the exercise, and it is not netmapper's work.
+  first tool, so the window is closing.
+- **Who migrates switch-migrator and pre-migration-checker onto it?** That is
+  the point of the exercise and the only way the estate ends up with one copy
+  rather than four. It is not netmapper's work, and 0001 wants it one tool at a
+  time with its own pull request each.
 
 ## 2. Is per-site output still what you want, now that you can see one?
 

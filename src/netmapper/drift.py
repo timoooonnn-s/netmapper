@@ -226,6 +226,38 @@ def _fabric_changes(old: Device, now: Device) -> Iterator[Change]:
             detail=_added_removed(gained, lost),
             devices=(now.id,),
         )
+    yield from _service_changes(old, now)
+
+
+def _service_changes(old: Device, now: Device) -> Iterator[Change]:
+    """A service that was rebound, or that gained or lost its attachments (0025).
+
+    An I-SID count that did not move hides both of these, and both are the kind
+    of change somebody made on purpose on a Tuesday and nobody wrote down: a
+    VLAN pointed at a different I-SID, or the ports taken out of a service that
+    is still configured.
+    """
+    before = {service.isid: service for service in old.services}
+    after = {service.isid: service for service in now.services}
+    for isid in sorted(set(before) & set(after)):
+        was, is_now = before[isid], after[isid]
+        if was.vlan_id != is_now.vlan_id:
+            yield Change(
+                kind="fabric",
+                title=f"{now.label} binds I-SID {isid} to VLAN {is_now.vlan_id or 'none'}",
+                detail=f"was VLAN {was.vlan_id or 'none'}",
+                devices=(now.id,),
+            )
+        gained_ports = sorted(set(is_now.ports) - set(was.ports))
+        lost_ports = sorted(set(was.ports) - set(is_now.ports))
+        if gained_ports or lost_ports:
+            yield Change(
+                kind="fabric",
+                title=f"{now.label} I-SID {isid} is on {len(is_now.ports)} ports, "
+                f"was {len(was.ports)}",
+                detail=_added_removed(gained_ports, lost_ports),
+                devices=(now.id,),
+            )
 
 
 def _routing_changes(old: Device, now: Device) -> Iterator[Change]:

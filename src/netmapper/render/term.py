@@ -120,6 +120,10 @@ def device_detail(plan: Plan, device: Device) -> str:
         if value:
             lines.append(f"{label:<11} {value}")
 
+    if device.services:
+        lines.append("")
+        lines.append("services")
+        lines.extend(f"{INDENT}{line}" for line in _service_lines(device))
     if device.vrfs:
         lines.append("")
         lines.append("VRFs")
@@ -151,6 +155,24 @@ def device_detail(plan: Plan, device: Device) -> str:
         lines.append("what did not work")
         lines.extend(f"{INDENT}{problem}" for problem in device.problems)
     return "\n".join(lines)
+
+
+def _service_lines(device: Device) -> list[str]:
+    """One line per I-SID: what it is, its VLAN, and what is attached here.
+
+    An attachment is the point - an I-SID with nothing in it on this node is
+    carried, not served - so the ports and MLTs are the right-hand column and a
+    service with none says so.
+    """
+    lines = []
+    for service in device.services:
+        vlan = f"VLAN {service.vlan_id}" if service.vlan_id is not None else ""
+        here = ", ".join((*service.ports, *(f"MLT {mlt}" for mlt in service.mlts)))
+        lines.append(
+            f"{service.isid:<10} {service.kind:<6} {vlan:<9} "
+            f"{here or 'nothing attached here'}   {service.name}".rstrip()
+        )
+    return lines
 
 
 def _fabric_words(device: Device) -> str:

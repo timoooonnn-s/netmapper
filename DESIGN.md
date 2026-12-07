@@ -154,13 +154,19 @@ are table stakes - unreachable, login failed, one-way LLDP, isolated segment,
 single point of failure, duplicate address or host name. The ones worth having
 are the fabric ones, because they are what actually breaks a Fabric Connect
 network: vIST down, an SMLT single-homed right now, an MLT with a member down,
-an adjacency up with no I-SID on the link, a nickname collision, a VLAN/I-SID
-binding two nodes disagree about, a VRF whose routes point where its peers' do
-not.
+a nickname collision, a VLAN/I-SID binding two nodes disagree about, a service
+with one attachment point, a VRF whose routes point where its peers' do not.
 
-Three of those need per-link I-SID and VLAN detail the snapshot does not carry
-today; `rules.NOT_YET` names them and says what each would need, so the gap is
-on the record rather than merely absent.
+The snapshot carries an I-SID's bindings - its VLAN, its ports, its MLTs - per
+device (0025), which is what the VLAN/I-SID rule reads. "An adjacency up with
+no I-SID on the link" is not in that list and will not be: on SPB an I-SID is
+bound at the edge and rides the whole fabric, so no link carries a particular
+service. A service attached on exactly one node is what that concern looks like
+in data that exists.
+
+One rule is still unwritten - a VRF whose routes point where its peers' do not,
+which needs per-prefix routing tables from every node. `rules.NOT_YET` names it,
+so the gap is on the record rather than merely absent.
 
 ## 8. Layout
 

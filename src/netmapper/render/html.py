@@ -228,9 +228,19 @@ def _device_data(plan: Plan, device: Device) -> dict[str, Any]:
             ["system id", device.system_id],
             ["nickname", device.nickname],
             ["vIST peer", _label_of(plan, device.vist_peer)],
-            ["I-SIDs", ", ".join(str(isid) for isid in device.isids[:12])],
+            ["I-SIDs", f"{len(device.isids)}" if device.isids else ""],
             ["platform", device.platform],
             ["vendor", device.vendor],
+        ],
+        "services": [
+            [
+                str(service.isid),
+                service.kind,
+                f"VLAN {service.vlan_id}" if service.vlan_id is not None else "",
+                ", ".join((*service.ports, *(f"MLT {mlt}" for mlt in service.mlts))),
+                service.name,
+            ]
+            for service in device.services
         ],
         "vrfs": [
             [
@@ -403,6 +413,7 @@ function show(id) {
   detail.appendChild(text('p', device.status + ' - ' + device.role, 'hint'));
   rows(detail, device.facts);
   listTable(detail, 'Links', device.links);
+  listTable(detail, 'Services', device.services);
   listTable(detail, 'VRFs', device.vrfs);
   listTable(detail, 'Ports', device.ports);
   if (device.evidence.length) {

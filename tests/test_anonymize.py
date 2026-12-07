@@ -102,6 +102,27 @@ def test_the_same_name_always_becomes_the_same_pseudonym() -> None:
     assert vault.name("core-02") != vault.name("core-01")
 
 
+def test_a_service_keeps_its_number_and_loses_its_name(lab_plan: Plan) -> None:
+    """An I-SID is topology; what somebody called it is often the customer (0025)."""
+    anonymous, _ = anonymize(lab_plan, Vault(key=KEY))
+    services = [s for device in anonymous.devices.values() for s in device.services]
+    assert services
+    assert {s.isid for s in services} >= {20040, 30100}
+    assert all(not s.name.startswith("ISID-") for s in services)
+    assert all(not s.name.startswith("FAN") for s in services)
+    assert all(s.name.startswith("service-") for s in services if s.name)
+    # the binding itself is topology and survives, or the plan stops being true
+    bound = {s.isid: s.vlan_id for s in services if s.vlan_id is not None}
+    assert bound[20040] == 40
+
+
+def test_the_same_service_name_always_becomes_the_same_pseudonym() -> None:
+    vault = Vault(key=KEY)
+    assert vault.service("Customer ACME") == vault.service("Customer ACME")
+    assert vault.service("Customer ACME") != vault.service("Floor 3")
+    assert vault.service("") == ""
+
+
 def test_a_vrf_that_everyone_has_keeps_its_name() -> None:
     vault = Vault(key=KEY)
     assert vault.vrf("GlobalRouter") == "GlobalRouter"

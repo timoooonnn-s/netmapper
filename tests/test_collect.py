@@ -269,3 +269,39 @@ def test_an_area_filter_does_not_exclude_what_it_cannot_classify(lab: Estate) ->
     assert sorted(lab.dialled) == sorted(LAB)
     assert len(plan.read_devices()) == 4
     assert not _scope_findings(plan)
+
+
+# ------------------------------------------------------------------- services
+
+
+def test_the_snapshot_keeps_what_each_i_sid_actually_is(lab: Estate) -> None:
+    """0025: `show i-sid` was already being read, and all but the number thrown away.
+
+    This is the lab's own data: VLAN 40 is I-SID 20040 with port 1/4 in it,
+    VLAN 60 is 20060 on MLT 20, and 30100 is an ELAN with two customer ports
+    on fe-01 and none on fe-02.
+    """
+    plan = discover(lab)
+    fe01 = plan.devices[FE01]
+    by_isid = {service.isid: service for service in fe01.services}
+
+    assert by_isid[20040].kind == "CVLAN"
+    assert by_isid[20040].vlan_id == 40
+    assert by_isid[20040].ports == ("1/4",)
+    assert by_isid[20060].mlts == (20,)
+    assert by_isid[30100].ports == ("1/8", "1/9")
+    assert by_isid[30100].vlan_id is None
+    assert by_isid[30100].attached
+
+    assert not {s.isid for s in plan.devices[FE02].services if s.attached} >= {30100}
+    # and the old field still says what it always did
+    assert fe01.isids == tuple(sorted(by_isid))
+
+
+def test_a_service_says_when_nothing_is_attached_to_it_here(lab: Estate) -> None:
+    """Carried, not served - which is the difference the rules are about."""
+    plan = discover(lab)
+    fan = next(s for s in plan.devices[FE01].services if s.isid == 16777001)
+    assert not fan.attached
+    assert fan.ports == ()
+    assert fan.mlts == ()

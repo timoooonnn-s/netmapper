@@ -24,6 +24,7 @@ from netmapper.model import (
     Plan,
     Role,
     RunInfo,
+    Service,
     Source,
     Status,
     normalize_mac,
@@ -81,6 +82,36 @@ def test_a_plan_survives_the_round_trip(tmp_path: Path) -> None:
     assert plan_to_jsonable(again) == plan_to_jsonable(plan)
     assert again.devices["a"].role is Role.BEB
     assert again.links[0].sources == (Source.ISIS,)
+
+
+def test_a_service_survives_the_round_trip() -> None:
+    """The rules read it out of a stored run, so it has to come back whole (0025)."""
+    device = _device(
+        "a",
+        "sw-a",
+        services=[
+            Service(
+                isid=20040,
+                kind="CVLAN",
+                name="ISID-20040",
+                vlan_id=40,
+                ports=("1/4", "1/5"),
+                mlts=(20,),
+            )
+        ],
+    )
+    again = plan_from_jsonable(plan_to_jsonable(_plan(device)))
+    service = again.devices["a"].services[0]
+    assert isinstance(service, Service)
+    assert (service.isid, service.vlan_id, service.kind) == (20040, 40, "CVLAN")
+    assert service.ports == ("1/4", "1/5")
+    assert service.mlts == (20,)
+    assert service.attached
+
+
+def test_a_service_with_nothing_in_it_says_so() -> None:
+    assert not Service(isid=16777001, name="FAN-ISID").attached
+    assert Service(isid=1, mlts=(20,)).attached
 
 
 def test_a_device_is_found_by_any_of_the_names_it_has() -> None:

@@ -15,7 +15,18 @@ import pytest
 from conftest import Estate
 
 from netmapper.collect import Discovery
-from netmapper.model import Bundle, Device, Evidence, Link, Plan, Port, RunInfo, Source, Status
+from netmapper.model import (
+    Bundle,
+    Device,
+    Evidence,
+    Link,
+    Plan,
+    Port,
+    RunInfo,
+    Service,
+    Source,
+    Status,
+)
 from netmapper.rules import findings, structural
 
 LAB = {
@@ -201,6 +212,92 @@ def test_a_bundle_that_is_entirely_down_is_not_this_finding() -> None:
     assert "bundle-member-down" not in rules_hit(plan_of(device))
 
 
+# -------------------------------------------------------------------- services
+
+
+def test_one_vlan_bound_to_two_isids_is_critical() -> None:
+    """The fault nobody sees from one switch: each node looks right on its own."""
+    plan = plan_of(
+        switch("a", services=[Service(isid=20040, vlan_id=40, ports=("1/4",))]),
+        switch("b", services=[Service(isid=20041, vlan_id=40, ports=("1/4",))]),
+    )
+    found = [f for f in findings(plan) if f.rule == "vlan-isid-disagreement"]
+    assert len(found) == 1
+    assert found[0].severity == "critical"
+    assert "VLAN 40" in found[0].title
+    assert "I-SID 20040 on a" in found[0].evidence
+    assert set(found[0].devices) == {"a", "b"}
+
+
+def test_one_isid_bound_to_two_vlans_is_critical() -> None:
+    """The same mistake spelled the other way round, and it breaks the same way."""
+    plan = plan_of(
+        switch("a", services=[Service(isid=20040, vlan_id=40)]),
+        switch("b", services=[Service(isid=20040, vlan_id=41)]),
+    )
+    found = [f for f in findings(plan) if f.rule == "isid-vlan-disagreement"]
+    assert len(found) == 1
+    assert "I-SID 20040" in found[0].title
+    assert "VLAN 41 on b" in found[0].evidence
+
+
+def test_a_fabric_that_agrees_says_nothing() -> None:
+    plan = plan_of(
+        switch("a", services=[Service(isid=20040, vlan_id=40, ports=("1/4",))]),
+        switch("b", services=[Service(isid=20040, vlan_id=40, ports=("1/9",))]),
+    )
+    assert "vlan-isid-disagreement" not in rules_hit(plan)
+    assert "service-attached-on-one-node" not in rules_hit(plan)
+
+
+def test_a_service_with_one_attachment_point_has_nowhere_to_go() -> None:
+    plan = plan_of(
+        switch("a", services=[Service(isid=30100, name="ISID-30100", ports=("1/8", "1/9"))]),
+        switch("b", services=[Service(isid=30100, name="ISID-30100")]),
+    )
+    found = [f for f in findings(plan) if f.rule == "service-attached-on-one-node"]
+    assert len(found) == 1
+    assert found[0].severity == "info"
+    assert "I-SID 30100 (ISID-30100)" in found[0].title
+    assert "1/8, 1/9" in found[0].evidence
+    assert set(found[0].devices) == {"a", "b"}
+
+
+def test_an_mlt_counts_as_an_attachment() -> None:
+    plan = plan_of(
+        switch("a", services=[Service(isid=20060, vlan_id=60, mlts=(20,))]),
+        switch("b", services=[Service(isid=20060, vlan_id=60, mlts=(20,))]),
+    )
+    assert "service-attached-on-one-node" not in rules_hit(plan)
+
+
+def test_a_service_attached_nowhere_is_left_alone() -> None:
+    """Unused configuration is a milder thing - and every reserved I-SID looks like it."""
+    plan = plan_of(
+        switch("a", services=[Service(isid=16777001, name="FAN-ISID")]),
+        switch("b", services=[Service(isid=16777001, name="FAN-ISID")]),
+    )
+    assert "service-attached-on-one-node" not in rules_hit(plan)
+
+
+def test_a_service_only_one_node_knows_is_not_this_finding() -> None:
+    """Nobody else carries it, so there is no far end that was meant to exist."""
+    plan = plan_of(
+        switch("a", services=[Service(isid=30100, ports=("1/8",))]),
+        switch("b"),
+    )
+    assert "service-attached-on-one-node" not in rules_hit(plan)
+
+
+def test_a_device_nobody_read_cannot_disagree_about_anything() -> None:
+    """Its services are unknown, not empty - absence of data is not a fault (0005)."""
+    plan = plan_of(
+        switch("a", services=[Service(isid=20040, vlan_id=40, ports=("1/4",))]),
+        Device(id="b", name="b", status=Status.UNREACHABLE),
+    )
+    assert "service-attached-on-one-node" not in rules_hit(plan)
+
+
 # ------------------------------------------------------- against the real lab
 
 
@@ -214,3 +311,16 @@ def test_the_lab_yields_the_findings_the_lab_has(estate: Callable[..., Estate]) 
     assert "nickname-collision" not in by_rule
     assert "isolated-segment" not in by_rule
     assert "single-point-of-failure" not in by_rule
+
+    # Real service data, read from `show i-sid` on all four nodes: the VLAN to
+    # I-SID mapping agrees everywhere, and two services have customer ports at
+    # one end only (0025).
+    assert "vlan-isid-disagreement" not in by_rule
+    assert "isid-vlan-disagreement" not in by_rule
+    lonely = {
+        isid
+        for finding in plan.findings
+        if finding.rule == "service-attached-on-one-node"
+        for isid in (int(finding.title.split()[1]),)
+    }
+    assert lonely == {20030, 30100}

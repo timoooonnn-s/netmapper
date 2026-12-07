@@ -137,6 +137,33 @@ class Bundle:
 
 
 @dataclass
+class Service:
+    """An I-SID as one device sees it: what it is, and what is attached here.
+
+    The I-SID number is the same number on every node in the fabric - that is
+    what an I-SID is - so what this records is the local half: which VLAN it is
+    bound to here, and which customer-facing ports and MLTs attach to it here.
+    Two nodes disagreeing about either is a fabric fault nobody sees from one
+    switch (0025).
+
+    This is configuration, not endpoint data: it says a port is in a service,
+    never what is plugged into it. 0022 is unaffected.
+    """
+
+    isid: int
+    kind: str = ""  # CVLAN, ELAN, ELINE... as the switch spells it
+    name: str = ""
+    vlan_id: int | None = None
+    ports: tuple[str, ...] = ()  # UNI ports attached to it here
+    mlts: tuple[int, ...] = ()  # MLTs attached to it here
+
+    @property
+    def attached(self) -> bool:
+        """Does anything actually hang off this service on this node?"""
+        return bool(self.ports or self.mlts)
+
+
+@dataclass
 class Vrf:
     """A routing instance, for the routing layer."""
 
@@ -183,7 +210,8 @@ class Device:
     ports: list[Port] = field(default_factory=list)
     bundles: list[Bundle] = field(default_factory=list)
     vrfs: list[Vrf] = field(default_factory=list)
-    isids: tuple[int, ...] = ()
+    isids: tuple[int, ...] = ()  # every I-SID this node knows, sorted
+    services: list[Service] = field(default_factory=list)  # and what each one is (0025)
     vist_peer: str = ""  # device id of the vIST partner
     other_addresses: tuple[str, ...] = ()  # more addresses that are this box
 
@@ -356,6 +384,7 @@ _NESTED: dict[str, type] = {
     "Evidence": Evidence,
     "Port": Port,
     "Bundle": Bundle,
+    "Service": Service,
     "Vrf": Vrf,
     "Device": Device,
     "Link": Link,

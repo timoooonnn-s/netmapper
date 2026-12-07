@@ -34,6 +34,7 @@ from netmapper.model import (
     Port,
     Role,
     RunInfo,
+    Service,
     Sighting,
     Source,
     Status,
@@ -392,6 +393,32 @@ def test_runs_names_the_latest() -> None:
     text = term.runs(["a", "b"], "plans")
     assert text.endswith("latest: b")
     assert "no runs" in term.runs([], "plans")
+
+
+def test_the_panel_says_what_each_service_is() -> None:
+    """0025: an I-SID number alone sends you back to the switch to find out what it is."""
+    device = Device(
+        id="a",
+        name="gx-11-s72-p1",
+        status=Status.READ,
+        isids=(20040, 30100, 16777001),
+        services=[
+            Service(isid=20040, kind="CVLAN", name="ISID-20040", vlan_id=40, ports=("1/4",)),
+            Service(isid=30100, kind="ELAN", name="ISID-30100", mlts=(20,)),
+            Service(isid=16777001, kind="ELAN", name="FAN-ISID"),
+        ],
+    )
+    plan = Plan(run=RunInfo(run_id=RUN_ID, started=""), devices={"a": device})
+    geometry = arrange(plan.devices, place(plan.devices))
+    page = html.render(plan, geometry, title="t", placement=place(plan.devices))
+    assert "Services" in page
+    assert "VLAN 40" in page
+    assert "MLT 20" in page
+
+    detail = term.device_detail(plan, device)
+    assert "services" in detail
+    assert "20040" in detail
+    assert "nothing attached here" in detail
 
 
 # ---------------------------------------------------------------------- layers

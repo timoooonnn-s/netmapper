@@ -9,10 +9,11 @@ of free text.
 
 What is replaced: host names, every address, serial numbers, the host part of
 every MAC, IS-IS system ids, site labels, VRF names, bundle and port
-descriptions, and who ran the run and where. What is kept: everything that is
-topology or hardware - models, releases, port numbers, speeds, VLAN ids,
-I-SIDs, nicknames, MLT ids, the OUI half of a MAC (the vendor is on the plan on
-purpose, 0005) and every link, finding and piece of evidence.
+descriptions, service names, and who ran the run and where. What is kept:
+everything that is topology or hardware - models, releases, port numbers,
+speeds, VLAN ids, I-SID numbers, nicknames, MLT ids, the OUI half of a MAC (the
+vendor is on the plan on purpose, 0005) and every link, finding and piece of
+evidence.
 
 Two things make the result checkable rather than hoped for.
 
@@ -77,6 +78,7 @@ class Vault:
     _serials: dict[str, str] = field(default_factory=dict)
     _sites: dict[str, str] = field(default_factory=dict)
     _vrfs: dict[str, str] = field(default_factory=dict)
+    _services: dict[str, str] = field(default_factory=dict)
 
     # ------------------------------------------------------------ one value each
 
@@ -163,6 +165,20 @@ class Vault:
             self._vrfs[text] = f"vrf-{len(self._vrfs) + 1}"
         return self._vrfs[text]
 
+    def service(self, raw: str) -> str:
+        """An I-SID's name. The number is topology and stays; the name is not.
+
+        `ISID-20040` says nothing, but a service is as often called after the
+        customer, the floor or the project that paid for it, and those are the
+        reason this flag exists (0019).
+        """
+        text = (raw or "").strip()
+        if not text:
+            return ""
+        if text not in self._services:
+            self._services[text] = f"service-{len(self._services) + 1}"
+        return self._services[text]
+
     # ----------------------------------------------------------------- free text
 
     def scrub(self, text: str) -> str:
@@ -191,6 +207,7 @@ class Vault:
             self._serials,
             self._sites,
             self._vrfs,
+            self._services,
         ):
             learned.update(mapping)
         learned.update(self._names)
@@ -269,6 +286,7 @@ def _device(device: Device, vault: Vault) -> Device:
         description=vault.scrub(device.description),
         ports=[_port(port, vault) for port in device.ports],
         bundles=[replace(bundle, name=f"mlt-{bundle.mlt_id}") for bundle in device.bundles],
+        services=[replace(s, name=vault.service(s.name)) for s in device.services],
         vrfs=[_vrf(vrf, vault) for vrf in device.vrfs],
         evidence=list(device.evidence),
         problems=list(device.problems),

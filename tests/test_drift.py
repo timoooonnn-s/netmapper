@@ -15,7 +15,17 @@ from conftest import Estate
 
 from netmapper.collect import Discovery
 from netmapper.drift import compare
-from netmapper.model import Bundle, Device, Link, Plan, RunInfo, Source, Status, Vrf
+from netmapper.model import (
+    Bundle,
+    Device,
+    Link,
+    Plan,
+    RunInfo,
+    Service,
+    Source,
+    Status,
+    Vrf,
+)
 
 BuildEstate = Callable[..., Estate]
 LAB2 = {f"10.99.0.1{n}": f"fe-9.4-gns3-lab2-fe-0{n}" for n in (1, 2, 3, 4)}
@@ -116,6 +126,35 @@ def test_an_isid_that_appeared() -> None:
     before = plan_of(switch("a", isids=(20040,)))
     after = plan_of(switch("a", isids=(20040, 30100)))
     assert compare(before, after).of_kind("fabric")[0].detail == "new: 30100"
+
+
+def test_a_vlan_pointed_at_a_different_isid() -> None:
+    """Invisible in the I-SID count, which is all drift could see before (0025)."""
+    before = plan_of(switch("a", isids=(20040,), services=[Service(isid=20040, vlan_id=40)]))
+    after = plan_of(switch("a", isids=(20040,), services=[Service(isid=20040, vlan_id=41)]))
+    changes = compare(before, after).of_kind("fabric")
+    assert len(changes) == 1
+    assert "binds I-SID 20040 to VLAN 41" in changes[0].title
+    assert changes[0].detail == "was VLAN 40"
+
+
+def test_ports_taken_out_of_a_service() -> None:
+    """The service is still configured, so nothing else in the plan moves."""
+    before = plan_of(
+        switch("a", isids=(30100,), services=[Service(isid=30100, ports=("1/8", "1/9"))])
+    )
+    after = plan_of(switch("a", isids=(30100,), services=[Service(isid=30100, ports=("1/8",))]))
+    changes = compare(before, after).of_kind("fabric")
+    assert len(changes) == 1
+    assert "I-SID 30100 is on 1 ports, was 2" in changes[0].title
+    assert changes[0].detail == "gone: 1/9"
+
+
+def test_a_service_that_did_not_move_says_nothing() -> None:
+    plan = plan_of(
+        switch("a", isids=(20040,), services=[Service(isid=20040, vlan_id=40, ports=("1/4",))])
+    )
+    assert not compare(plan, plan_of(*plan.devices.values())).of_kind("fabric")
 
 
 def test_the_lab_before_and_after_three_cables(estate: BuildEstate) -> None:

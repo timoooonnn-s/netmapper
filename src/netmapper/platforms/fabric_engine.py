@@ -34,7 +34,7 @@ from typing import Any, TypeVar
 
 import fabric_weft as weft
 
-from ..model import Bundle, Device, Port, Role, Source, Status, Vrf, normalize_mac
+from ..model import Bundle, Device, Port, Role, Service, Source, Status, Vrf, normalize_mac
 from .base import Claim, Collected, FabricMember, Runner, collect_steps
 
 KEY = "fabric_engine"
@@ -132,6 +132,7 @@ class FabricEngine:
 
         device.ports = ports
         device.bundles = bundles
+        device.services = [_service(isid) for isid in sorted(isids, key=lambda i: i.isid)]
         device.isids = tuple(sorted({isid.isid for isid in isids}))
         device.role = _role(device, isids)
 
@@ -517,6 +518,26 @@ def _vrf(name: str, routes: Sequence[weft.IpRoute]) -> Vrf:
         has_default_route=any(prefix.startswith("0.0.0.0") for prefix in prefixes),
         prefix_count=len(prefixes),
         next_hops=tuple(sorted(next_hops)),
+    )
+
+
+def _service(isid: weft.Isid) -> Service:
+    """One `show i-sid` row as the plan keeps it (0025).
+
+    What is kept is the service and its local attachments: the VLAN it is bound
+    to here, and the ports and MLTs that are in it here. The customer VLAN tag
+    on a port binding is dropped - it is per-port detail that no rule reads and
+    every device would carry a row of.
+    """
+    ports = tuple(binding.port for binding in isid.port_bindings) + tuple(isid.vlan_member_ports)
+    mlts = tuple(binding.mlt_id for binding in isid.mlt_bindings) + tuple(isid.vlan_member_mlts)
+    return Service(
+        isid=isid.isid,
+        kind=isid.isid_type or "",
+        name=isid.name or "",
+        vlan_id=isid.vlan_id,
+        ports=tuple(sorted(set(ports), key=port_key)),
+        mlts=tuple(sorted(set(mlts))),
     )
 
 

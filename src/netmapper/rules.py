@@ -12,12 +12,12 @@ address or a host name that two boxes answer to. Table stakes, and all of them
 come out of the snapshot and `graph`.
 
 *Fabric*: the ones that actually break a Fabric Connect network. An SMLT with no
-vIST partner and a bundle with a member down are here. The rest of section 7's
-list - an adjacency up with no I-SID on the link, a VLAN/I-SID binding two nodes
-disagree about, a VRF whose routes point where its peers' do not - needs per-link
-I-SIDs and per-VLAN bindings that the snapshot deliberately does not carry yet
-(`model`, decision 0015). They are named in `NOT_YET` rather than half-written,
-because a rule that only sometimes has its input is a rule nobody trusts.
+vIST partner, a bundle with a member down, a nickname collision, a VLAN two
+nodes bind to different I-SIDs, and a service with one attachment point. The
+last two read the per-device I-SID bindings the snapshot carries (0025). One
+item of section 7's list is still unwritten - a VRF whose routes point where its
+peers' do not - and it is named in `NOT_YET` rather than half-written, because a
+rule that only sometimes has its input is a rule nobody trusts.
 
 A rule is a function from a plan to findings. Adding one is one line in `RULES`.
 """
@@ -44,11 +44,19 @@ INFO = "info"
 
 # Section 7 rules that need data the snapshot does not hold yet. Listed so the
 # gap is visible in the code rather than only in somebody's memory.
-NOT_YET = (
-    "adjacency up with no I-SID on the link",
-    "a VLAN/I-SID binding two nodes disagree about",
-    "a VRF whose routes point where its peers' do not",
-)
+NOT_YET = ("a VRF whose routes point where its peers' do not",)
+"""What section 7 still promises and the snapshot still cannot feed.
+
+The VLAN/I-SID one is written (0025). "An adjacency up with no I-SID on the
+link" is not, and will not be in this shape: on SPB an I-SID is bound at the
+edge and rides the whole fabric, so no link carries a particular service and
+nothing a switch reports says otherwise. `services_attached_on_one_node` is
+what that concern actually looks like in data - a service with nowhere to go.
+
+The VRF one needs per-prefix routing tables from every node to compare, which
+is a different and much heavier snapshot than this one. Named here so the gap
+is visible in the code rather than only in somebody's memory.
+"""
 
 # How a device that could not be read is reported. Unreachable is the mild one -
 # a box can be off on purpose; a refused login is a plan with a hole in it that
@@ -277,6 +285,97 @@ def bundles_missing_a_member(plan: Plan) -> Iterator[Finding]:
             )
 
 
+def vlan_isid_disagreements(plan: Plan) -> Iterator[Finding]:
+    """Two nodes that bind one VLAN to different I-SIDs, or the reverse (0025).
+
+    This is the fault nobody sees from one switch. Each node is internally
+    consistent and its own `show i-sid` looks right; the service simply never
+    joins up, because a frame leaving VLAN 40 as I-SID 20040 arrives at a node
+    that puts 20041 into VLAN 40. Both directions of the mapping are checked,
+    because either spelling of the mistake breaks it the same way.
+    """
+    by_vlan: dict[int, dict[int, list[str]]] = {}
+    by_isid: dict[int, dict[int, list[str]]] = {}
+    for device in _sorted(plan.read_devices()):
+        for service in device.services:
+            if service.vlan_id is None:
+                continue
+            by_vlan.setdefault(service.vlan_id, {}).setdefault(service.isid, []).append(device.id)
+            by_isid.setdefault(service.isid, {}).setdefault(service.vlan_id, []).append(device.id)
+
+    for vlan, isids in sorted(by_vlan.items()):
+        if len(isids) < 2:
+            continue
+        yield Finding(
+            rule="vlan-isid-disagreement",
+            severity=CRITICAL,
+            title=f"VLAN {vlan} is bound to {len(isids)} different I-SIDs",
+            devices=tuple(sorted({owner for owners in isids.values() for owner in owners})),
+            evidence="; ".join(
+                f"I-SID {isid} on {_labels(plan, owners)}" for isid, owners in sorted(isids.items())
+            ),
+            advice="One VLAN, one I-SID, fabric-wide. Traffic in this VLAN does not cross.",
+        )
+
+    for isid, vlans in sorted(by_isid.items()):
+        if len(vlans) < 2:
+            continue
+        yield Finding(
+            rule="isid-vlan-disagreement",
+            severity=CRITICAL,
+            title=f"I-SID {isid} is bound to {len(vlans)} different VLANs",
+            devices=tuple(sorted({owner for owners in vlans.values() for owner in owners})),
+            evidence="; ".join(
+                f"VLAN {vlan} on {_labels(plan, owners)}" for vlan, owners in sorted(vlans.items())
+            ),
+            advice="The two VLANs are one broadcast domain, which is rarely what was meant.",
+        )
+
+
+def services_attached_on_one_node(plan: Plan) -> Iterator[Finding]:
+    """A service several nodes know, with something plugged in at one of them.
+
+    An L2 VSN exists to carry traffic between places. One attachment point
+    means there is nowhere for that traffic to go - the far end was never
+    configured, or its ports were moved and nobody removed the service.
+
+    A service attached nowhere is left alone: that is unused configuration, a
+    different and much milder thing, and it is also what every platform-
+    reserved I-SID looks like (onboarding, FAN), which would be pure noise.
+    """
+    known: dict[int, list[str]] = {}
+    attached: dict[int, list[str]] = {}
+    named: dict[int, str] = {}
+    for device in _sorted(plan.read_devices()):
+        for service in device.services:
+            known.setdefault(service.isid, []).append(device.id)
+            named.setdefault(service.isid, service.name)
+            if service.attached:
+                attached.setdefault(service.isid, []).append(device.id)
+
+    for isid, owners in sorted(known.items()):
+        here = attached.get(isid, [])
+        if len(owners) < 2 or len(here) != 1:
+            continue
+        holder = plan.device(here[0])
+        bound = next((s for s in holder.services if s.isid == isid), None) if holder else None
+        where = ", ".join(
+            (
+                *(bound.ports if bound else ()),
+                *(f"MLT {mlt}" for mlt in (bound.mlts if bound else ())),
+            )
+        )
+        label = f"I-SID {isid}" + (f" ({named[isid]})" if named.get(isid) else "")
+        yield Finding(
+            rule="service-attached-on-one-node",
+            severity=INFO,
+            title=f"{label} is attached on {_labels(plan, here)} only",
+            devices=tuple(sorted(owners)),
+            evidence=f"{where or 'attached'} on one node; {len(owners)} nodes carry the service",
+            advice="Nothing can reach anything through a service with one attachment point.",
+        )
+
+
 RULES: tuple[Rule, ...] = (
     unread_devices,
     one_sided_links,
@@ -287,6 +386,8 @@ RULES: tuple[Rule, ...] = (
     nickname_collisions,
     smlt_without_a_vist,
     bundles_missing_a_member,
+    vlan_isid_disagreements,
+    services_attached_on_one_node,
 )
 
 

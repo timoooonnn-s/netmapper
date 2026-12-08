@@ -104,6 +104,7 @@ class FabricEngine:
 
     key = KEY
     netmiko_device_type = "extreme_vsp"
+    probe = "show sys-info"
 
     def identifies(self, banner: str) -> bool:
         lowered = banner.lower()

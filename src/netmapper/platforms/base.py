@@ -94,9 +94,17 @@ class Platform(Protocol):
 
     key: str
     netmiko_device_type: str
+    # The one command that makes this family introduce itself. `collect` runs it
+    # to find out what it has dialled, so it must be cheap, read-only, and
+    # answerable before anything is known about the box (0032).
+    probe: str
 
     def identifies(self, banner: str) -> bool:
-        """True when this platform recognises itself in a `show sys-info` reply."""
+        """True when this platform recognises itself in a probe's reply.
+
+        Any platform is offered any probe's output, not only its own: an ERS
+        introduces itself in `show sys-info` just as a VOSS box does.
+        """
         ...
 
     def collect(

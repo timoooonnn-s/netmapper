@@ -9,127 +9,114 @@ Ordered by how much is riding on them.
 
 ---
 
-## 1. The session layer moved to fabric-weft. PR #3 needs merging.
+## 1. fabric-weft: which repository is canonical, and who migrates onto it
 
-**Settled, and not by me.** `show-session` is gone - checkout, git history and
-all - and its replacement is better: the session layer now lives in fabric-weft
-as `fabric_weft.session`, extracted from switch-migrator's `connection.py`
-rather than written out again, and fabric-weft amended its own decision 0002
-(no connections, no dependencies) head-on to take it. netmiko and paramiko are
-its `[session]` extra, so `pip install fabric-weft` still installs nothing and
-the parsers still import with nothing.
+**Settled.** The session layer lives in fabric-weft as `fabric_weft.session`,
+extracted from switch-migrator's `connection.py` rather than written out again,
+and it is on that repository's `main` - you merged PR #3 yourself. netmapper
+points at it (0024), depends on one library instead of two, and the live path
+is verified end to end.
 
-**What I did.** netmapper points at the new address.
-[0024](docs/decisions/0024-session-layer-is-fabric-weft-session.md) records it
-and supersedes 0023. `dial.py` did not change shape - it was written as an
-adapter against a name, and both sides are the same extraction, so the names
-all matched. netmapper now depends on **one** library instead of two, the
-bundle carries one instead of two, and I verified the live path end to end:
-a real TCP attempt, `DialFailed` with a one-line reason, and the same from the
-zipapp. I did not rebuild `show-session`: two copies of one layer is the thing
-0017 exists to prevent.
+**What I still need.**
 
-**What I need from you.**
+- **Which repository is the real fabric-weft.** You said it runs in a separate
+  GitLab in the company; this machine's checkout has only your GitHub. If
+  GitLab is canonical and GitHub is a mirror, that belongs in fabric-weft's
+  README, because the next person to extract something into it will push to
+  whichever remote they found first. Give me the URL and I will add the remote;
+  the push there, with whatever VPN and credentials it needs, is yours.
+- **Who migrates pre-migration-checker and TRuffle.** That is the point of the
+  exercise and the only way the estate ends up with one copy of the SSH layer
+  rather than four. switch-migrator is yours. The other two are unassigned, and
+  fabric-weft's 0028 wants them one at a time with a pull request each. They can
+  start now: the layer is on `main`.
 
-- **Merge [PR #3](https://github.com/timoooonnn-s/fabric-engine-parser/pull/3)
-  on fabric-engine-parser.** Until it does, `fabric_weft.session` exists only on
-  the `session-layer` branch. Anyone on `main` gets a netmapper that parses and
-  renders perfectly and cannot dial anything - with one sentence saying so,
-  which is the designed failure, but still a failure.
-- **Who migrates switch-migrator, pre-migration-checker and TRuffle onto it?**
-  That is the point of the exercise and the only way the estate ends up with
-  one copy rather than four. You said switch-migrator is yours. The other two
-  are still unassigned, and fabric-weft's 0028 wants them one at a time with a
-  pull request each.
+## 2. Is there an hour when a full sweep is unwelcome?
 
-## 2. Is per-site output still what you want, now that you can see one?
+This is the half of the old pacing question your answer did not cover, and it is
+the half only you can answer. The run is now bounded at 200 sessions, four at a
+time, stopping two hops past the seed (0028) - so a free run is minutes, not an
+afternoon, and it says so before it starts.
 
-**What I changed.** DESIGN section 1 says a plan is written per site. Rendering
-the four-node lab that way produced thirty files, and on a real estate it is a
-dozen sites times two formats times four SVG layers - a share folder nobody
-opens. The whole plan is also the only artifact where a link *between* two sites
-is drawn at all.
+What I still do not know is what your monitoring alerts on, and whether a full
+read of the estate is a thing to do at nine in the morning or out of hours. If
+there is a window or a rate your SOC would rather see, tell me and it becomes
+the default in `netmapper.toml.example` rather than something each person has to
+remember. Until then the defaults are gentle and nothing is scheduled: netmapper
+runs as a person, under their own credentials, never as a service account (0021).
 
-So `plan` now writes the whole plan by default, and `--per-site` adds the
-per-site sets. Nothing was removed.
+---
 
-**What I need from you.** Whether the per-site set is what you actually carry
-into a room, in which case I will make it the default again and put the whole
-plan behind a flag instead. You have been in that room; I have not.
+## In flight
 
-## 3. Should `find` resolve a host name through DNS?
-
-**The tension.** DESIGN section 9 says no call that leaves the host, including
-vendor lookups - which is why the OUI table is a file in the package. But
-`netmapper find printer-3f-07` has to turn that name into an address somehow,
-and the only thing that can is the resolver.
-
-**What I did.** `find` resolves host names with `socket.getaddrinfo`, and
-`--no-dns` turns that off. A MAC or an IP address never touches the resolver,
-and nothing about a *plan* resolves anything. My reading is that the rule is
-about data sources - no DCIM, no vendor API, nothing that makes the picture
-depend on another system, which is why the vendor table is a file (0005) - and
-that asking the resolver what `printer-3f-07` means is the same class of thing
-as asking a switch for its ARP table.
-
-**What I need from you.** A yes, or a correction. If the rule is literal, I will
-make `--no-dns` the default and `find` will ask you for the address.
-
-## 4. BOSS/ERS and Junos: whose captures, and when?
-
-0011 says these wait on fabric-weft parsers, and 0010 forbids writing a command
-mapping with no real output behind it. I wrote neither platform. They are not
-hard once the input exists - `platforms/fabric_engine.py` is the template, and
-`platforms/__init__.py` takes a new one in one line.
-
-What I need is a capture set per platform, from real boxes in this estate:
-identity, interfaces, LLDP neighbours, and routes. Everything after that is
-mechanical. If BOSS matters more than it looks, say so and I will push the
-parsers into fabric-weft first.
-
-## 5. How much of the estate may a run touch, and when?
-
-0021 says netmapper runs as a person, four sessions at a time, pacing available,
-never scheduled - and 150 logins from one host in a minute is what a sweep looks
-like to anyone watching. The defaults are deliberately gentle: `workers = 4`,
-`pace = 0.0`, `max_sessions = 500` as a runaway guard.
-
-I do not know what your monitoring actually alerts on, or whether a full read of
-the estate is a thing to do in the morning or out of hours. If there is a limit
-or a window, tell me and it becomes the default in `netmapper.toml.example`
-rather than something each person remembers.
-
-## 6. Does anything else in the estate want the plan as data?
-
-Every artifact today is for a person: HTML to read, drawio to edit, SVG to
-print, a terminal summary to paste into a ticket. `run.json` is the snapshot,
-and its shape is netmapper's own business - I have been changing it freely.
-
-If something else is going to read it - a dashboard, a CMDB import, another
-script - say so, because then it is an interface and stops being free to change.
-Until you say so I will keep treating it as private.
-
-## 7. Old ERS gear needs paramiko 3.x. This machine has 5.1.
-
-fabric-weft pins `paramiko>=3.4,<4` in its `[session]` extra, because 4.x
-dropped the `ssh-dss` host keys and SHA-1 key exchanges that the oldest ERS/BOSS
-boxes present as their only option. The interpreter netmapper is being developed
-against has paramiko 5.1.0, and the session layer says so at session setup:
-
-    this paramiko build does not implement ssh-rsa, ssh-dss,
-    diffie-hellman-group14-sha1 ... very old ERS gear may still refuse to connect
-
-For Fabric Engine it changes nothing. It decides whether netmapper can reach a
-BOSS stackable at all, the day BOSS support arrives (question 4). If those boxes
-matter, the jump host needs the pinned paramiko - and if they do not, the pin
-can go and the estate can move on. I do not know which, and it is not a thing to
-guess on the day somebody needs the plan.
+- **BOSS/ERS and Junos are written** (0031), from the captures in your other
+  repositories and from vendor documentation, under 0010's rule that
+  doc-derived output is labelled as such. They are on the `boss-and-junos`
+  branch, not on `main`, waiting on fabric-weft's PR ahead of them.
+  `--fabric-engine-only` still gives you a run that touches only the family we
+  are sure of (0028).
 
 ---
 
 ## Not questions - things I decided and you can overrule
 
 Small, and listed only so nothing was changed quietly.
+
+- **Per-site output stays an extra, not the default.** Your words: an overview
+  by default, with the choice of a site split when you need one. That is what
+  `plan` does; `--per-site` adds the per-site sets and nothing was removed.
+- **`find` resolves a host name through DNS** (0029), on by default, because
+  what people actually have is a name - a ticket says "pc-4711 cannot print".
+  The answer says what it resolved to, and a name DNS does not know says that
+  plainly instead of "not a MAC or an address". `--no-dns` turns it off. This is
+  still the only lookup netmapper makes outside the devices themselves.
+- **A run is bounded, and says so before it starts** (0028). The session cap is
+  **200**, not 500 - your "way too much" was right, and 200 leaves room for an
+  estate that grew rather than a crawl that got loose. The LLDP walk past the
+  seed now stops at **2 hops** by default (`--expand-hops`), while the fabric
+  itself is never cut by that, because one login names every member and reading
+  them all is bounded whatever the diameter. `--depth` still caps everything
+  when you ask it to. And `plan` prints its bounds before the first session,
+  then a line per wave, so a long sweep is never silent.
+  **It cannot loop**: every device is interned once and only an unread one is
+  ever dialled, so a cycle in the network is a cycle in the drawing and not in
+  the crawl. That was already true - it was just nowhere anybody could see it.
+- **A box is now dialled as what it probably is** (0032). 0031 left one thing
+  open that I have since closed: every session used to open with the Fabric
+  Engine profile, so an ERS or a Junos box was recognised but never actually
+  read. Now each platform carries its own probe (`show sys-info` for Fabric
+  Engine and BOSS, `show version` for Junos), the profile a session opens with
+  comes from what is already free - a platform already established, else the
+  system description a neighbour gave over LLDP, else Fabric Engine - and the
+  other families' probes are asked in the session that is already open. Only a
+  box whose family we guessed wrong costs a second login: exactly one, counted
+  against the same 200-session budget, and a run with no room left says so
+  rather than quietly overrunning. Never guessed from a host name - a naming
+  convention is somebody's habit, not evidence. `--fabric-engine-only` is
+  unchanged and still opens Fabric Engine sessions and nothing else.
+- **Old ERS gear: the pin belongs to the host, not to netmapper** (0030). I read
+  what switch-migrator does - it appends the SHA-1 key exchanges, CBC ciphers
+  and `ssh-rsa`/`ssh-dss` host keys to the *end* of paramiko's preference lists,
+  so modern gear is unaffected - and that code came across with the session
+  layer, so netmapper already inherits it. But measured on this machine,
+  paramiko 5.1 has **removed** all three SHA-1 key exchanges and both legacy
+  host-key types; only the CBC ciphers are left. A library cannot be talked into
+  offering what it has deleted. So netmapper adds no pin and one sentence: a
+  negotiation failure now names the cause and says `paramiko>=3.4,<4` - but only
+  when the installed paramiko has actually lost the algorithms. A jump host that
+  must reach old ERS installs that paramiko; one that only talks to Fabric
+  Engine does not care.
+- **`run.json` stays private, and the idea is parked.** You said everything is
+  meant to be read by people for now, so I keep treating the snapshot's shape as
+  netmapper's own business and change it freely. The day something else reads
+  it, it becomes an interface and that is a decision record.
+- **The documentation is in three parts at your word.** `README.md` is first
+  glance - what it is, how to install it, the five commands, the flags worth
+  knowing - `docs/REFERENCE.md` is every command, flag, config key, output file
+  and finding in detail, and `docs/DEVELOPMENT.md` is how to work on it: the
+  checks, the fixtures, how to add a rule or a platform, and the invariants not
+  to break. `DESIGN.md` stays what it was, the shape of the whole thing in one
+  page.
 
 - **The last fabric rule is written, and the route detail is a flag.** You said
   you would rather keep the small snapshot (1.2 MB at estate size), with a

@@ -25,8 +25,9 @@ transport contract, and the implementation of it comes from the session layer
 
 from __future__ import annotations
 
+import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -47,9 +48,8 @@ from .model import (
 )
 from .platforms import PLATFORMS
 from .platforms.base import Claim, Collected, FabricMember, Platform, Runner
+from .platforms.fabric_engine import KEY as FABRIC_ENGINE
 from .site import SiteRules
-
-PROBE = "show sys-info"
 
 # LLDP capabilities worth a login attempt: a bridge or a router. The strings are
 # what VOSS prints - `Br / Rt`, `Br / Br` - lower-cased and split on non-letters.
@@ -97,10 +97,23 @@ class Options:
     workers: int = 4  # sessions at once; a bounded pool, never one per device
     pace: float = 0.0  # seconds each session waits before it opens (0021)
     # A guard against a runaway crawl, not a target: 150+ nodes is the plan
-    # (0012). It counts sessions, not nodes - a roster of a thousand members
-    # costs nothing, and logging in to a thousand boxes is a different matter.
-    max_sessions: int = 500
+    # (0012), so 200 leaves room for an estate that grew without leaving room
+    # for a crawl that got loose. It counts sessions, not nodes - a roster of a
+    # thousand members costs nothing to know about, and logging in to a thousand
+    # boxes is a different matter (0028).
+    max_sessions: int = 200
     expand: bool = True  # follow LLDP beyond the fabric
+    # How far past the seed the LLDP crawl may wander, in hops. The fabric is
+    # not subject to it: its members are named by the roster from one login, so
+    # reading all of them is bounded and known in advance (0006). Everything
+    # else is a walk into a network nobody measured, which is the one way a run
+    # can take all afternoon, so it stops close by unless told otherwise (0028).
+    expand_hops: int = 2
+    # Read Fabric Engine and nothing else: the family netmapper is sure of
+    # (0011). A device LLDP calls something else is never dialled; one that
+    # turns out to be something else is left after the banner, before any
+    # command runs (0028).
+    fabric_engine_only: bool = False
     oui_file: str | None = None  # a local IEEE file, if one is configured (0005)
     # Keep every VRF's prefixes rather than a count (0027). Off, because it
     # is the one option that changes the size of an artifact by an order of
@@ -120,14 +133,17 @@ class Options:
 class _Memo:
     """A session that answers a repeated command from memory.
 
-    Discovery runs `show sys-info` to pick the platform, and the platform runs it
-    again as the first of its own steps. Caching makes that one round trip
-    instead of two without either side knowing about the other.
+    Discovery probes the box to pick the platform, and the platform runs the
+    same identity command again as the first of its own steps. Caching makes
+    that one round trip instead of two without either side knowing about the
+    other. A reopened session gets a fresh memo, which is the point: the
+    answers from the wrong profile are not carried over (0032).
     """
 
     runner: Runner
     name: str = ""
     answers: dict[str, str] = field(default_factory=dict)
+    closed: bool = False
 
     def __post_init__(self) -> None:
         self.name = self.runner.name
@@ -138,7 +154,11 @@ class _Memo:
         return self.answers[command]
 
     def close(self) -> None:
-        self.runner.close()
+        # Closed twice when a reopen is refused by the session limit, and a
+        # transport asked to hang up twice is entitled to object.
+        if not self.closed:
+            self.closed = True
+            self.runner.close()
 
 
 @dataclass
@@ -223,16 +243,23 @@ class Discovery:
         *,
         platforms: Sequence[Platform] = PLATFORMS,
         options: Options | None = None,
+        progress: Callable[[str], None] | None = None,
     ) -> None:
         self.dialler = dialler
         self.platforms = tuple(platforms)
         self.options = options or Options()
+        # Where to say what the run is doing. A sweep of an estate is minutes of
+        # silence otherwise, and silence is indistinguishable from a hang (0028).
+        self.progress = progress
         self.index = Index()
         self.reports: list[_Reported] = []
         self.roster: dict[str, FabricMember] = {}
         self.sessions = 0
         self._dialable: set[int] = set()  # id() of devices LLDP called network gear
         self._hops: dict[int, int] = {}  # id() of device -> hops from the seed
+        # Sessions are counted from worker threads when a wrong profile costs a
+        # second login, so the counter needs a lock around it (0032).
+        self._lock = threading.Lock()
         self._out_of_scope: dict[str, list[str]] = {}  # why -> device labels
 
     # ------------------------------------------------------------------- the run
@@ -248,17 +275,26 @@ class Discovery:
         first = self.index.add(Device(id=seed, mgmt_address=seed))
         self._hops[id(first)] = 0
         wave = self._within_budget([first])
+        number = 0
         while wave:
+            number += 1
             self.sessions += len(wave)
+            self._say(f"wave {number}: {len(wave)} to read, {self.sessions} session(s) used")
             for device, collected in self._read_wave(wave):
                 self._absorb(device, collected)
             wave = self._within_budget(self._next_wave())
+        read = sum(1 for device in self.index.devices if device.status is Status.READ)
+        self._say(f"read {read} of {len(self.index.devices)} devices in {self.sessions} session(s)")
 
         devices = {device.id: device for device in self.index.devices}
         links = self._links()
         info.finished = _now()
         info.counts = _counts(self.index.devices, links)
         return Plan(run=info, devices=devices, links=links, findings=self._scope_findings())
+
+    def _say(self, line: str) -> None:
+        if self.progress is not None:
+            self.progress(line)
 
     def _read_wave(self, wave: Sequence[Device]) -> list[tuple[Device, Collected | None]]:
         """Read a whole wave at once, bounded. Sessions are the slow part of a run.
@@ -277,15 +313,27 @@ class Discovery:
         """One session, start to finish. Never raises: a device that cannot be
         read is a node with a reason on it (0005), not the end of the run.
         """
-        runner = self._dial(device)
+        opened_as = self._profile_for(device)
+        runner = self._dial(device, opened_as)
         if runner is None:
             return None
         deep = not self.roster  # the fabric-wide tables, until one session gives them
         try:
-            platform = self._identify(runner, device)
+            platform = self._identify(runner, device, opened_as)
+            if self.options.fabric_engine_only and (
+                platform is None or platform.key != FABRIC_ENGINE
+            ):
+                what = platform.key if platform is not None else "not a platform we know"
+                self._note_scope(f"it is {what}, and this run reads Fabric Engine only", device)
+                return None
             if platform is None:
                 device.status = Status.FAILED
                 return None
+            if platform.netmiko_device_type != opened_as.netmiko_device_type:
+                reopened = self._reopen(device, platform, runner)
+                if reopened is None:
+                    return None
+                runner = reopened
             return platform.collect(runner, device, deep=deep, keep_routes=self.options.keep_routes)
         except Exception as exc:  # one device must never end the run
             device.status = Status.FAILED
@@ -294,8 +342,69 @@ class Discovery:
         finally:
             runner.close()
 
-    def _dial(self, device: Device) -> Runner | None:
-        """Ping, then log in. Which of the two failed is what the plan shows."""
+    def _profile_for(self, device: Device) -> Platform:
+        """Which platform to open the session as, before anything has answered.
+
+        Free information only: the platform a previous session or a previous run
+        already established, else the LLDP system description a neighbour gave
+        us about this box, else Fabric Engine - which `platforms.PLATFORMS`
+        puts first because it is the family this tool is for and the one it
+        knows best (0031).
+
+        Guessing from an address or a host name is deliberately not here. A
+        naming convention is somebody's habit, and a wrong profile costs a
+        second login to find out (0032).
+
+        `--fabric-engine-only` short-circuits all of it: that run opens Fabric
+        Engine sessions and no others, whatever a neighbour said (0028).
+        """
+        if self.options.fabric_engine_only:
+            return self._fabric_engine()
+        if device.platform:
+            for platform in self.platforms:
+                if platform.key == device.platform:
+                    return platform
+        if device.description:
+            for platform in self.platforms:
+                if platform.identifies(device.description):
+                    return platform
+        return self.platforms[0]
+
+    def _fabric_engine(self) -> Platform:
+        """The Fabric Engine platform, or the first one a test handed us."""
+        for platform in self.platforms:
+            if platform.key == FABRIC_ENGINE:
+                return platform
+        return self.platforms[0]
+
+    def _reopen(self, device: Device, platform: Platform, old: Runner) -> Runner | None:
+        """The second login, when the profile we opened with was the wrong one.
+
+        The commands a platform runs are only half of reading it: the driver,
+        the paging command and whether there is an `enable` at all belong to the
+        profile the session was opened with, and those are wrong for an ERS or a
+        Junos box opened as VOSS. So a box that turns out to be something else
+        gets exactly one more session, counted against the same budget as any
+        other, and never a third (0032).
+        """
+        old.close()
+        with self._lock:
+            if self.sessions >= self.options.max_sessions:
+                self._note_scope(
+                    f"it is a {platform.key} device and the session limit left no room "
+                    "to open it again with the right profile",
+                    device,
+                )
+                return None
+            self.sessions += 1
+        self._say(f"{device.label}: reopening as {platform.key}")
+        return self._dial(device, platform)
+
+    def _dial(self, device: Device, platform: Platform) -> Runner | None:
+        """Ping, then log in, with `platform`'s netmiko profile.
+
+        Which of the two failed is what the plan shows.
+        """
         host = _host_of(device)
         if not host:
             device.problems.append("no address or name to dial")
@@ -310,7 +419,7 @@ class Discovery:
             # `workers / pace` sessions a second (0021).
             time.sleep(self.options.pace)
         try:
-            return _Memo(self.dialler.open(host))
+            return _Memo(self.dialler.open(host, device_type=platform.netmiko_device_type))
         except DialFailed as exc:
             # Not UNREACHABLE: it answered the ping a moment ago, so "nothing is
             # there" is the one thing this is not. Either the login was refused,
@@ -323,17 +432,39 @@ class Discovery:
             device.problems.append(f"{host}: {exc}")
         return None
 
-    def _identify(self, runner: Runner, device: Device) -> Platform | None:
-        """Which platform this is, from what it says about itself."""
-        try:
-            banner = runner.run(PROBE)
-        except Exception as exc:  # an unknown box may not have the command
-            device.problems.append(f"{PROBE}: {exc}")
-            return None
-        for platform in self.platforms:
-            if platform.identifies(banner):
-                return platform
-        device.problems.append(f"platform not recognised from {PROBE}")
+    def _identify(self, runner: Runner, device: Device, opened_as: Platform) -> Platform | None:
+        """Which platform this is, from what it says about itself.
+
+        The profile's own probe first, then the other platforms' probes in the
+        same session. `show sys-info` is not a Junos command and `show version`
+        is not how a VOSS box introduces itself, so one probe per family is the
+        price of recognising a box nobody described in advance - and a command
+        in a session that is already open is the cheap half of this (0032).
+
+        A probe's answer is offered to every platform, not just the one whose
+        probe it is: an ERS introduces itself in `show sys-info` as well.
+        """
+        # In Fabric Engine-only mode the box is read as Fabric Engine or not at
+        # all, so the other families' probes would be two round trips spent on
+        # a device this run is going to decline anyway.
+        order = [opened_as]
+        if not self.options.fabric_engine_only:
+            order += [platform for platform in self.platforms if platform is not opened_as]
+
+        asked: list[str] = []
+        for platform in order:
+            if platform.probe in asked:
+                continue
+            asked.append(platform.probe)
+            try:
+                answer = runner.run(platform.probe)
+            except Exception as exc:  # an unknown box may not have the command
+                device.problems.append(f"{platform.probe}: {exc}")
+                continue
+            for candidate in self.platforms:
+                if candidate.identifies(answer):
+                    return candidate
+        device.problems.append(f"platform not recognised from {', '.join(asked)}")
         return None
 
     # --------------------------------------------------------------- what it gave
@@ -461,10 +592,33 @@ class Discovery:
         return id(device) in self._dialable
 
     def _in_scope(self, device: Device) -> bool:
+        """The scope gates, cheapest and most certain first.
+
+        A fabric member is treated differently on purpose: the roster names
+        every one of them from one login, so reading the fabric is bounded
+        whatever its diameter, and a hop limit meant to stop a crawl should not
+        quietly cut the thing the tool is for (0006, 0028).
+        """
         options = self.options
+        in_fabric = device.system_id in self.roster
         hops = self._hops.get(id(device))
+
         if options.max_hops is not None and (hops is None or hops > options.max_hops):
             return self._note_scope(f"it is more than {options.max_hops} hop(s) out", device)
+        if not in_fabric:
+            reach = options.expand_hops
+            if options.max_hops is not None:
+                reach = min(reach, options.max_hops)
+            if hops is None or hops > reach:
+                return self._note_scope(
+                    f"it is {reach} hop(s) past the seed, outside the fabric", device
+                )
+            if options.fabric_engine_only and not self._looks_fabric_engine(device):
+                return self._note_scope(
+                    "LLDP does not call it a Fabric Engine switch, and this run "
+                    "reads Fabric Engine only",
+                    device,
+                )
         if options.areas and device.area and device.area not in options.areas:
             return self._note_scope(f"it is in area {device.area}", device)
         if options.sites:
@@ -472,6 +626,20 @@ class Discovery:
             if site not in options.sites:
                 return self._note_scope(f"it is at site {site}", device)
         return True
+
+    def _looks_fabric_engine(self, device: Device) -> bool:
+        """Does what a neighbour said about this box sound like Fabric Engine?
+
+        Empty means "no idea", which is a yes: LLDP descriptions are optional
+        and a box that gave none is not a box to skip on a guess. The banner
+        settles it after the login, before any other command runs.
+        """
+        if not device.description:
+            return True
+        return any(
+            platform.key == FABRIC_ENGINE and platform.identifies(device.description)
+            for platform in self.platforms
+        )
 
     def _note_scope(self, why: str, device: Device) -> bool:
         """Remember a device the scope kept us out of. Always returns False."""

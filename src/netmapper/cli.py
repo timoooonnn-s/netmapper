@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import anonymize as anonymizer
 from . import rules
-from .collect import Dialler, Discovery
+from .collect import Dialler, Discovery, Options
 from .config import Config, ConfigError, Credentials, credentials, load
 from .dial import SessionLayerMissing, sessions
 from .drift import compare
@@ -76,6 +76,8 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
         areas=args.area,
         only_sites=args.site,
         keep_routes=args.with_routes,
+        expand_hops=args.expand_hops,
+        fabric_engine_only=args.fabric_engine_only,
     )
     if args.workers:
         options = replace(options, workers=args.workers)
@@ -96,11 +98,12 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
     if args.with_routes:
         print(
             "keeping every prefix: no extra commands, but the snapshot will be "
-            "much larger than usual - see README, 'the verbose snapshot'",
+            "much larger than usual - see docs/REFERENCE.md, 'the verbose snapshot'",
             file=sys.stderr,
         )
     print(f"reading {seed} ...", file=sys.stderr)
-    plan = Discovery(live, options=options).run(seed, run)
+    print(_bounds(options), file=sys.stderr)
+    plan = Discovery(live, options=options, progress=_progress).run(seed, run)
 
     placement = place(plan.devices, config.sites)
     for device_id, site in placement.site_of.items():
@@ -117,6 +120,39 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
     for path in written:
         print(f"written   {path}")
     return 1 if any(f.severity == "critical" for f in plan.findings) else 0
+
+
+def _progress(line: str) -> None:
+    """Say what the run is doing, on stderr, so stdout stays the plan's own.
+
+    An estate sweep is minutes of nothing otherwise, and nothing is what a hang
+    looks like too (0028).
+    """
+    print(f"  {line}", file=sys.stderr)
+
+
+def _bounds(options: Options) -> str:
+    """What this run will and will not do, before it does it.
+
+    Printed unasked, because "it will read my whole network for hours" is the
+    reasonable fear about a tool that logs in to things, and the answer is four
+    numbers the run already knows (0028).
+    """
+    parts = [
+        f"at most {options.max_sessions} sessions",
+        f"{options.workers} at a time",
+    ]
+    if options.pace:
+        parts.append(f"{options.pace}s apart")
+    if options.max_hops is not None:
+        parts.append(f"nothing more than {options.max_hops} hop(s) out")
+    if not options.expand:
+        parts.append("the fabric only, no LLDP expansion")
+    else:
+        parts.append(f"LLDP expansion stops {options.expand_hops} hop(s) out")
+    if options.fabric_engine_only:
+        parts.append("Fabric Engine only")
+    return "bounds: " + ", ".join(parts)
 
 
 def _size(path: Path) -> str:
@@ -360,6 +396,17 @@ def _parser() -> argparse.ArgumentParser:
         help="keep every VRF's prefixes in the snapshot - a much larger file (decision 0027)",
     )
     plan.add_argument("--depth", type=int, metavar="N", help="read no further than N hops out")
+    plan.add_argument(
+        "--expand-hops",
+        type=int,
+        metavar="N",
+        help="how far past the seed the LLDP crawl may wander (default 2; the fabric is never cut)",
+    )
+    plan.add_argument(
+        "--fabric-engine-only",
+        action="store_true",
+        help="dial Fabric Engine switches and nothing else - the family netmapper is sure of",
+    )
     plan.add_argument(
         "--area", action="append", default=[], metavar="AREA", help="only read this SPB area"
     )

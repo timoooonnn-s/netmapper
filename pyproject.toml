@@ -39,6 +39,12 @@ files = ["src", "tests", "tools"]
 python_version = "3.11"
 strict = true
 
+[[tool.mypy.overrides]]
+# paramiko ships no stubs. netmapper does not use it - the session layer does -
+# but `dial` reads its algorithm tables to tell old gear from a broken host.
+module = ["paramiko.*"]
+ignore_missing_imports = true
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

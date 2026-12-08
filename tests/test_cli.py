@@ -119,6 +119,26 @@ def test_a_kept_route_keeps_the_next_hop_the_switch_printed(lab: Estate, plans: 
     assert all(route["via"] for route in local)
 
 
+def test_plan_says_what_it_will_do_before_it_does_it(
+    lab: Estate, plans: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The fear about a tool that logs in to things is "how long, and how far".
+
+    Both answers are numbers the run already knows, so it prints them unasked,
+    on stderr, before the first session (0028) - and then says what it is doing
+    while it does it, because silence and a hang look the same.
+    """
+    run(["plan", SEED, "--fabric-engine-only", "--depth", "3"], plans, lab)
+    printed = capsys.readouterr().err
+    assert "at most 200 sessions" in printed
+    assert "4 at a time" in printed
+    assert "nothing more than 3 hop(s) out" in printed
+    assert "LLDP expansion stops 2 hop(s) out" in printed
+    assert "Fabric Engine only" in printed
+    assert "wave 1: 1 to read" in printed
+    assert "read 4 of 4 devices in 4 session(s)" in printed
+
+
 def test_plan_writes_a_set_per_site_only_when_asked(lab: Estate, plans: Path) -> None:
     """A dozen sites times four layers is a folder nobody opens, so: a flag."""
     run(["plan", SEED, "--per-site"], plans, lab)

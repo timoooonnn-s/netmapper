@@ -268,8 +268,8 @@ def test_the_page_is_still_one_file_at_estate_size(
     assert page.count('class="device"') == len(estate.devices)
 
 
-# The numbers the README promises for `--with-routes`, pinned here so a change
-# to the model cannot quietly make them wrong. 0027 is the decision; the README
+# The numbers docs/REFERENCE.md promises for `--with-routes`, pinned here so a
+# change to the model cannot quietly make them wrong. 0027 is the decision; that
 # table is what somebody reads before passing the flag.
 SUMMARY_BUDGET_MB = 1.5
 PER_ROUTE_BYTES = 60
@@ -288,7 +288,7 @@ def test_the_summary_snapshot_stays_a_file_somebody_can_mail(estate: Plan, tmp_p
 def test_the_verbose_snapshot_costs_what_the_readme_says(estate: Plan, tmp_path: Path) -> None:
     """One route is tens of bytes, and there is one per prefix per VRF per device.
 
-    Run at a hundred prefixes rather than the thousand the README tabulates,
+    Run at a hundred prefixes rather than the thousand the reference tabulates,
     because this has to stay a unit test; the cost is linear in the count and
     the assertion is on the cost of one route, which is what scales.
     """

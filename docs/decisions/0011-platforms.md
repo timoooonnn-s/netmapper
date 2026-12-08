@@ -1,5 +1,9 @@
 # 0011 - Platforms in the first version
 
+**Amended by [0031](0031-boss-and-junos-each-with-its-own-evidence.md):** BOSS
+and Junos are read now, the Junos line's "routes per VRF" is not, and 0031 says
+what evidence stands behind each family. The platform list below still holds.
+
 **2026-11-30**
 
 ## Context

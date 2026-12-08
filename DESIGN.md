@@ -12,6 +12,11 @@ stack installed at all. Every choice below has a record in
 [0001](docs/decisions/0001-rebuild.md) for why the first one went, and
 [QUESTIONS.md](QUESTIONS.md) for what is waiting on an answer.
 
+This document is the shape of the thing and the reasons for it. What it *does* -
+every command, flag, config key, output file and finding - is
+[docs/REFERENCE.md](docs/REFERENCE.md); how to work on it is
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
 ---
 
 ## 1. What it is for
@@ -55,7 +60,7 @@ Two things keep it worth running between audits:
 one seed
    │
    ├─ 1. read it ───────────────────────────────────────────────┐
-   │     show sys-info -> platform                              │
+   │     probe -> platform (reopen once if it is not VOSS)      │
    │     in an SPB fabric?                                      │
    │        yes -> show isis lsdb + spbm nick-name              │
    │               = EVERY fabric member, from this one login   │
@@ -137,9 +142,24 @@ No Mermaid (unreadable past ~30 nodes), no GraphML, no DOT, no Visio, no Excel.
 | | |
 |---|---|
 | **Fabric Engine / VOSS** | Full. The flagship. Via fabric-weft. |
-| **BOSS / ERS** | Secondary. Once its parsers are in fabric-weft. |
-| **Juniper Junos** | If captures arrive: identity, interfaces, LLDP, routes per VRF. |
+| **BOSS / ERS** | Read: identity, ports, MLTs, LLDP, the IST partner. Real work captures (0031). |
+| **Juniper Junos** | Read: identity, ports, addresses, LLDP. Vendor documentation only, labelled as such (0031). No `show route`: a plain routing table on an SRX is tens of thousands of prefixes and the samples to write a parser from are not there. |
 | anything else | A marked node: what was seen, by whom, vendor from its MAC. |
+
+The three are registered in confidence order, which is also the order
+`identify` tries them in. What a platform cannot know it leaves empty: an ERS
+has no nickname, no I-SIDs and no VRFs, and a plan that draws those blank on an
+ERS is right.
+
+**A box is dialled as what it probably is, and read as what it turned out to
+be** (0032). Each platform carries its own probe - `show sys-info` for Fabric
+Engine and BOSS, `show version` for Junos - and the profile a session opens with
+comes from what is already known for free: a platform already established, else
+the system description a neighbour gave over LLDP, else Fabric Engine. Never
+from a host name. The other families' probes are then asked in the session that
+is already open, and only a family that wants a different netmiko profile costs
+a second login - exactly one, counted against the same session budget as
+everything else (0028).
 
 EXOS, FortiGate and Check Point are not supported. (0011)
 
@@ -177,7 +197,7 @@ and not the default (0027): `--with-routes` keeps every prefix, runs no extra
 command, and turns a 1.2 MB snapshot into a 16 MB one at a thousand prefixes a
 VRF. With it, the rule names the prefixes a peer is missing and the ones it
 cannot forward, and `drift` names the prefixes a VRF gained and lost. The
-README has the measured table; the artifacts somebody reads are unchanged
+reference has the measured table; the artifacts somebody reads are unchanged
 either way, because the routes live in `run.json` alone.
 
 ## 8. Layout
@@ -192,7 +212,7 @@ netmapper/
 │   ├── dial.py                 # the adapter onto fabric_weft.session; ICMP here (0024)
 │   ├── model.py                # devices, links, evidence, findings
 │   ├── collect.py              # the four stages of section 3
-│   ├── platforms/              # base.py, fabric_engine.py (boss, junos: 0011)
+│   ├── platforms/              # base.py, fabric_engine.py, boss.py, junos.py
 │   ├── graph.py                # components, articulation points, bridges
 │   ├── site.py                 # grouping by name prefix and SPB area
 │   ├── layout.py               # tiered placement, deterministic, wrapped and fanned at scale

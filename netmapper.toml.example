@@ -23,8 +23,15 @@ workers = 4
 # pace = 1.0 the run opens at most four sessions a second.
 pace = 0.0
 
-# A guard against a runaway crawl. It counts sessions, not nodes.
-max_sessions = 500
+# A guard against a runaway crawl, not a target. It counts sessions, not nodes:
+# knowing about a thousand devices is free, logging in to them is not.
+max_sessions = 200
+
+# How far past the seed the LLDP crawl may wander, in hops. The fabric itself
+# is never cut by this - one login names every member, so reading all of them
+# is bounded whatever the diameter. This bounds the walk into everything else,
+# which is the part nobody has measured. 0 is the same as --no-expand.
+expand_hops = 2
 
 # A local copy of the IEEE OUI file, if you have one. Without it netmapper uses
 # its own short table (data/oui.tsv) and leaves a vendor blank rather than

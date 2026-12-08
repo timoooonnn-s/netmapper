@@ -53,6 +53,10 @@ class Replay:
 
     directory: Path
     name: str = "replay"
+    # The netmiko profile this session was opened with. Recorded rather than
+    # ignored because which profile a box is dialled with is a decision of its
+    # own now (0032), and the only way to see a decision is to watch it.
+    device_type: str = ""
     commands: list[str] = field(default_factory=list)
     closed: bool = False
 
@@ -109,13 +113,20 @@ class Estate:
             raise DialFailed(host, "no CLI prompt within the timeout")
         if host not in self.folders:
             raise DialFailed(host, "no route to host")
-        session = Replay(directory=_fixtures() / self.folders[host], name=host)
+        session = Replay(
+            directory=_fixtures() / self.folders[host], name=host, device_type=device_type
+        )
         self.sessions.append(session)
         return session
 
     @property
     def dialled(self) -> list[str]:
         return [session.name for session in self.sessions]
+
+    @property
+    def profiles(self) -> list[tuple[str, str]]:
+        """`(host, netmiko profile)` per session opened, in order (0032)."""
+        return [(session.name, session.device_type) for session in self.sessions]
 
     def commands_to(self, host: str) -> list[str]:
         return [

@@ -143,10 +143,20 @@ Small, and listed only so nothing was changed quietly.
   against.
 - **Parallel links are drawn fanned out**, 15px apart, in all three renderers,
   so a two-member MLT looks like two cables.
-- **The bundle is a reproducible zipapp** carrying netmapper and fabric-weft -
-  parsers and session layer both - but not netmiko and paramiko, which are
-  compiled and belong to the jump host. It refuses an interpreter older than 3.11 with one sentence
-  rather than an `ImportError` about `StrEnum`.
+- **The bundle is one self-extracting text file that rebuilds this repository**
+  (0033), at your word: the same shape as TRuffle's and fabric-weft's, because a
+  delivery nobody runs the way the others are run is a delivery that does not
+  work. Move the file to the server, run it there, and the tree is on disk;
+  `./netmapper plan <seed>` runs it with nothing installed, and a newer bundle
+  run in the same folder updates that copy, removing only files a bundle
+  installed. The zipapp is gone. **Nothing of fabric-weft's is in it**, also at
+  your word - it is a separate repository with a bundle of its own, and a copy
+  in here would be a second truth about which parsers a host is running. So a
+  complete install on a bare host is two bundles; netmapper's unpacker looks for
+  the other one and says whether it found it, with the path it expects. netmiko
+  and paramiko are the jump host's own, as before. An interpreter older than
+  3.11 still gets one sentence rather than an `ImportError` about `StrEnum` -
+  now from `./netmapper`, which is the file such a Python can still parse.
 - **A device that answers ICMP but opens no session is `failed`, not
   `unreachable`.** It demonstrably answered, so "nothing is there" is the one
   thing it is not; the reason is on the device.

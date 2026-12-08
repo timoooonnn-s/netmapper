@@ -387,52 +387,67 @@ anything else before reading it.
 
 ## The bundle
 
-One file, no install, for a host you cannot pip into.
+One text file, no install, for a host you cannot pip into - the same shape as
+TRuffle's and fabric-weft's bundles, because that is the delivery these hosts
+already use (0033): one file, moved to the server, run there, and the whole
+repository is on disk.
 
 ```bash
 python3 tools/make-bundle.py
 ```
 
-Writes `dist/netmapper-<version>.pyz`. Copy it over and run it:
+Writes `dist/netmapper-bundle-<version>.py`: plain ASCII, a base64 `tar.gz` of
+the git-tracked tree with a SHA-256 inside it. No zip anywhere, because a zip is
+what a mail gateway strips. On the far side:
 
 ```bash
-python3 netmapper.pyz plan gx-11-s72-p1
+python3 netmapper-bundle-<version>.py          # -> ./netmapper, or update in place
+python3 netmapper-bundle-<version>.py /srv/net # unpack or update exactly there
+python3 netmapper-bundle-<version>.py --list   # show the contents, write nothing
 ```
 
-For a host you can only reach by mail - a `.pyz` is a zip, and a zip is what a
-gateway strips:
+Run inside a folder that already holds netmapper - its git checkout included -
+it updates that copy in place; anywhere else it creates `./netmapper`. Then:
 
 ```bash
-python3 tools/make-bundle.py --mail
+cd netmapper && ./netmapper plan gx-11-s72-p1
 ```
 
-Writes `dist/netmapper-bundle-<version>.py`: the same bundle as plain ASCII
-with a SHA-256 inside it. On the far side:
+`./netmapper` is the launcher: it puts `src/` on the path, finds fabric-weft,
+and checks that this Python is 3.11 or newer before importing anything - so an
+older interpreter gets one sentence and not a traceback. There is nothing to
+install. `python3 -m netmapper` works too wherever `src/` is already on the
+path.
 
-```bash
-python3 netmapper-bundle-<version>.py
-```
+**Updating.** A newer bundle rewrites what changed, says so file by file, and
+removes files the new version dropped - but only files a bundle installed, which
+is what `.netmapper-files` in the folder records. A file a mail client reflowed
+is refused by the checksum rather than half-installed. Re-running the same
+bundle reports every file unchanged and touches nothing. An older bundle over a
+newer copy asks first.
 
-That checks the checksum, writes `netmapper.pyz` next to itself and tells you
-the next command. A directory argument puts it somewhere else
-(`python3 netmapper-bundle-<version>.py /srv/net`); `--list` shows what is
-inside and writes nothing; a file a mail client reflowed is refused rather than
-half-installed. Re-running it is safe - same contents, it says so; different
-contents, it replaces and says so.
+**What it carries:** netmapper's own git-tracked tree, all 88 files of it -
+source, launcher, tests, `docs/decisions/`, and `tools/make-bundle.py` itself,
+so a far side that is a git checkout can build the next bundle (an unpacked copy
+is not one, and says so). 283 KB of text.
 
-If you want the source on the far side, a zipapp is a zip:
-`unzip netmapper.pyz -d netmapper-src`.
+**What it does not carry.**
 
-**What the bundle carries:** netmapper and fabric-weft - parsers and session
-layer both. **Not** netmiko and paramiko, which are compiled and have to match
-the host's Python; the jump host supplies those. So `show`, `drift` and the
-renderers work from the bundle alone, and `plan` and `find` need the SSH stack
-present - if it is missing, the first dial says so and names what to install.
+| | |
+|---|---|
+| **fabric-weft** | a separate repository with a bundle of its own. Unpack `fabric-engine-parser-bundle-<version>.py` next to netmapper's folder, so `../fabric-engine-parser/src/fabric_weft` exists - or install it. netmapper parses nothing and opens no session without it (0004, 0024) |
+| **netmiko, paramiko** | compiled, and they have to match the host's Python and OpenSSL. The jump host's own. Without them `show`, `drift` and re-rendering still work; `plan` and `find` say what to install |
+| **your files** | `netmapper.toml`, `plans/`, `runs/`, `.git`, `.venv` are never packed, never overwritten and never removed |
 
-It needs Python 3.11 or newer and says so plainly on an older one. Both forms
-are built from the contents and nothing else - no build time, no host name - so
-two people building from one commit get the same bytes, and "is this the one we
-tested?" is a question `cmp` can answer.
+The unpacker looks for fabric-weft and prints which case the host is in, with
+the path it expects, so nothing has to be discovered later.
+
+It is built from the contents and nothing else - no build time, no host name, no
+owners - so two people building from one commit get the same bytes, and "is this
+the one we tested?" is a question `cmp` can answer. Two different builds may not
+share a file name: bump `__version__` in `src/netmapper/__init__.py` (and
+`pyproject.toml`, which must agree) or pass `--force`. Building needs git;
+unpacking needs Python 3.8 and the standard library, and netmapper itself 3.11.
 
 **Old ERS/BOSS gear** needs SHA-1 key exchange and `ssh-rsa` host keys, which
 paramiko 4 removed. The session layer still offers them where the library has

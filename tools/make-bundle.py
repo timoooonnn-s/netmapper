@@ -1,357 +1,494 @@
 #!/usr/bin/env python3
-"""Build the one file you can carry to a jump host: `netmapper.pyz`.
+"""Pack netmapper (this repository) into ONE self-extracting text file, e.g. to send it
+by mail.
 
-A jump host in this estate is a machine where `pip install` is a ticket and an
-outbound connection to an index is not going to happen. It does have Python.
-So the delivery that actually works is a zipapp: one file, copied over by share
-or scp, run as `python netmapper.pyz plan <seed>`.
+    python3 tools/make-bundle.py            ->  dist/netmapper-bundle-<version>.py
+    python3 tools/make-bundle.py --force    ->  replace a bundle of the same name
+    python3 tools/make-bundle.py --out DIR  ->  write it to DIR instead of dist/
 
-What goes in: netmapper itself and fabric-weft - parsers and session layer
-both, stdlib only at their core, so they travel - and the offline OUI table.
-What does not:
-netmiko and paramiko, which are compiled underneath and must match the host's
-Python and OpenSSL. Those are the jump host's own install, and `netmapper.dial`
-already says so in one sentence when they are missing - as do the parts of this
-tool that need no network at all (`show`, `drift`, re-rendering a stored run),
-which work from the bundle alone.
+The file name carries the version (`__version__` in src/netmapper/__init__.py, which must
+match pyproject.toml), so bump it before shipping changed contents: two different bundles
+must never share a name, or someone installs the wrong one.
 
-The archive is byte-for-byte reproducible: files in sorted order, one fixed
-timestamp, no build host anywhere in it. Two people building from the same
-commit get the same bundle, which is how you answer "is this the one we
-tested?" without trusting a file name.
+On the target machine:
 
-    python3 tools/make-bundle.py                 # -> dist/netmapper-<version>.pyz
-    python3 tools/make-bundle.py --out /tmp/nm.pyz
-    python3 tools/make-bundle.py --check         # build, then run --version from it
-    python3 tools/make-bundle.py --mail          # also dist/netmapper-bundle-<version>.py
+    python3 netmapper-bundle-<version>.py          # inside an existing copy (or its git
+                                                   # checkout): update in place;
+                                                   # elsewhere: a new ./netmapper
+    python3 netmapper-bundle-<version>.py DIR      # unpack / update exactly there
+    python3 netmapper-bundle-<version>.py --list   # only show what is inside
 
-`--mail` writes the same bundle a second way: plain ASCII, self-extracting,
-SHA-256 inside. A `.pyz` is a zip, and a zip is what a mail gateway strips or
-quarantines - which is the only route to some of these hosts. On the far side
-`python3 netmapper-bundle-<version>.py` checks the checksum and writes
-`netmapper.pyz` out, and from there it is the file above. The shape is
-TRuffle's `tools/make-bundle.py`, which solved this first.
+Then `cd netmapper && ./netmapper plan <seed>`. Nothing to install: the launcher puts
+`src/` on the path itself. The bundle is plain ASCII (a base64-encoded tar.gz) with a
+SHA-256 checksum, so a damaged attachment is detected before anything is written, and a
+zip - which is what a mail gateway strips - never enters into it. It never contains,
+overwrites or removes the site's own files (netmapper.toml, plans/, runs/, .git, .venv),
+so it is also the way to update an existing copy. Only files under git are packed, as
+they are on disk, uncommitted edits included (they are listed).
 
-Standard library only, on purpose: the thing that builds the bundle for a
-machine that cannot install anything cannot itself need an install.
+**It carries netmapper and nothing else** (0033). fabric-weft is a separate repository
+with a bundle of its own; unpack that one next to this one, or install it. netmiko and
+paramiko are compiled and belong to the jump host. The commands that touch no network -
+`show`, `drift`, re-rendering a stored run - work with netmapper and fabric-weft alone.
+
+The same contents always give the same bytes and the same checksum, so rebuilding an
+unchanged tree is a no-op and `cmp` can answer "is this the one we tested?" (0019).
+Building needs git. Unpacking needs Python 3.8+ and nothing else.
+
+The shape is TRuffle's `tools/make-bundle.py` and fabric-weft's, which are the ones
+already in use on these hosts: one file, moved to the server, run there, and the whole
+repository is on disk.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hashlib
-import importlib.util
+import io
 import re
 import subprocess
 import sys
-import zipfile
+import tarfile
+import time
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SHEBANG = b"#!/usr/bin/env python3\n"
-# A fixed date in the zip entries, so the bundle is a function of its contents.
-# 1980-01-01 is the earliest a zip can record.
-TIMESTAMP = (1980, 1, 1, 0, 0, 0)
-SKIP = ("__pycache__", ".pyc", ".pyo", ".DS_Store")
-
-MAIN = """\
-# Entry point for the zipapp. Keep this boring, and 3.6-compatible: it runs on
-# whatever Python the jump host has, before anything of ours has had a chance to
-# explain itself. A jump host where `python3` is 3.6 or 3.9 is the normal case,
-# and `ImportError: cannot import name 'StrEnum'` is not a thing to hand
-# somebody at 2am - so the floor is checked here, in the one file that can still
-# be parsed and run by those versions.
-import sys
-
-MINIMUM = (3, 11)
-
-if sys.version_info < MINIMUM:
-    sys.stderr.write(
-        "netmapper needs Python %d.%d or newer; this is %s.\\n"
-        "Try another interpreter on this host, e.g. python3.11 netmapper.pyz ...\\n"
-        % (MINIMUM[0], MINIMUM[1], sys.version.split()[0])
-    )
-    sys.exit(2)
-
-from netmapper.cli import main  # noqa: E402 - only after the version check
-
-sys.exit(main())
-"""
 
 
-def version() -> str:
-    """The version in pyproject.toml, read without a TOML parser on old Pythons."""
-    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    found = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
-    return found.group(1) if found else "0"
+@dataclass(frozen=True)
+class Part:
+    """One git checkout that goes into the bundle."""
+
+    label: str  # its name, as the bundle's title gives it
+    root: Path
+    prefix: str  # where its files land inside the bundle; "" = the top level
+    ship: str  # regex: which of its tracked files are shipped
+    version_file: str  # holds its __version__
 
 
-# The library that travels with netmapper, and where to look for it: the
-# sibling checkout first, then wherever it is installed. It carries the session
-# layer as `fabric_weft.session` (0024), so there is one of these, not two.
-LIBRARIES = {
-    "fabric_weft": (
-        "fabric-engine-parser",
-        "netmapper parses nothing and opens no session without it (0004, 0024)",
-    ),
-}
+# --- what this bundle is (the only part that differs between the projects) ----------------
+FOLDER = "netmapper"  # the folder a fresh unpack creates
+# One part, and one on purpose. netmapper's bundle used to carry fabric-weft inside it;
+# it does not any more (0033). That library is a separate project with other tools
+# depending on it, it lives in its own GitLab, and it has a bundle of its own built by
+# its own repository - so a copy in here would be a second truth about which version of
+# the parsers a host is running. The whole tree ships: the tests and the decision records
+# are how this tool is worked on, and 86 small text files is 200 KB.
+PARTS = (Part("netmapper", ROOT, "", r"^", "src/netmapper/__init__.py"),)
+# The site's own files: never packed, never overwritten, never removed by an update.
+# `netmapper.toml` is somebody's site names and pace, `plans/` and `runs/` are the output
+# of their runs, and a bundle that stepped on either would be a tool that eats evidence.
+SITE_FILES = (
+    r"(^|/)(dist|build|plans|runs|\.git|\.venv|venv|\.claude|__pycache__|\.pytest_cache"
+    r"|\.ruff_cache|\.mypy_cache|\.DS_Store)(/|$)|(^|/)netmapper\.toml$|\.(pyc|log)$"
+)
+REQUIRES = (3, 11)  # netmapper's own Python floor (pyproject, and the launcher checks it)
+# Nothing to install: `./netmapper` puts `src/` on the path and finds fabric-weft either
+# installed or unpacked beside this folder. A jump host where `pip install` is a ticket is
+# the reason this bundle exists at all, so the unpacked tree has to run as it lands.
+INSTALL: tuple[str, ...] = ()
+EXAMPLES = (("netmapper.toml", "netmapper.toml.example"),)
+# What netmapper cannot do without, and is deliberately not in here (0033). The unpacker
+# looks for it and says which of the two cases the host is in.
+NEEDS = ("fabric_weft", "fabric-engine-parser")
+# CHECK is inlined into the unpacker as a double-quoted literal, so it must not hold a
+# double quote of its own.
+CHECK = "./netmapper --version"
+NOTES = (
+    "Live run: netmiko and paramiko are the jump host's own (compiled, must match its "
+    "Python and OpenSSL). Without them, show / drift / re-rendering a stored run still work.",
+    "Old ERS gear needs paramiko>=3.4,<4 on the host - decision 0030.",
+    "The tests replay fabric-weft's captures, so they skip unless that checkout is a "
+    "sibling of this folder. They are development evidence, not a runtime dependency.",
+)
+# ------------------------------------------------------------------------------------------
+
+_VERSION_RE = re.compile(r'^__version__ = "([^"]+)"', re.MULTILINE)
+_PYPROJECT_VERSION_RE = re.compile(
+    r'^\[project\][^\[]*?^version = "([^"]+)"', re.MULTILINE | re.DOTALL
+)
+_PAYLOAD_LINE = 76
 
 
-def library(package: str) -> Path:
-    """Where a bundled library's package lives: the sibling checkout, or the install."""
-    checkout, why = LIBRARIES[package]
-    sibling = ROOT.parent / checkout / "src" / package
-    if sibling.is_dir():
-        return sibling
-    spec = importlib.util.find_spec(package)
-    if spec is None or not spec.origin:
-        raise SystemExit(
-            f"{checkout} is neither a sibling checkout (../{checkout}) nor importable "
-            f"here, and {why}."
+class BundleError(Exception):
+    """The bundle cannot be built as asked."""
+
+
+def _git(root: Path, *args: str) -> list[str]:
+    done = subprocess.run(["git", "-C", str(root), *args, "-z"], capture_output=True, check=False)
+    if done.returncode:
+        raise BundleError(
+            f"{root}: git {' '.join(args)} failed - bundles are built from "
+            f"a git checkout ({done.stderr.decode(errors='replace').strip()})"
         )
-    return Path(spec.origin).resolve().parent
+    return [n for n in done.stdout.decode("utf-8").split("\0") if n]
 
 
-def fabric_weft() -> Path:
-    """Kept as its own name: the bundle test and older scripts call it."""
-    return library("fabric_weft")
+def part_files(part: Part) -> list[str]:
+    """The part's shipped files, relative to its root. What is left out and why is said."""
+    site = re.compile(SITE_FILES)
+    ship = re.compile(part.ship)
+    for name in _git(part.root, "ls-files", "--others", "--exclude-standard"):
+        print(f"  not included ({part.label}, not in git - commit it to ship it): {name}")
+    for name in _git(part.root, "ls-files", "--modified"):
+        print(f"  packed with UNCOMMITTED changes ({part.label}): {name}")
+    names = []
+    for name in _git(part.root, "ls-files", "--cached"):
+        if not ship.search(name) or not (part.root / name).is_file():
+            continue
+        if site.search(name):
+            print(f"  not included ({part.label}, a site file even though tracked): {name}")
+            continue
+        names.append(name)
+    return sorted(names)
 
 
-def wanted(path: Path) -> bool:
-    return path.is_file() and not any(part in str(path) for part in SKIP)
+def part_version(part: Part) -> str:
+    """__version__ of the part, which must agree with its pyproject.toml."""
+    text = (part.root / part.version_file).read_text(encoding="utf-8")
+    found = _VERSION_RE.search(text)
+    if found is None:
+        raise BundleError(f"no __version__ in {part.root / part.version_file}")
+    pyproject = (part.root / "pyproject.toml").read_text(encoding="utf-8")
+    declared = _PYPROJECT_VERSION_RE.search(pyproject)
+    if declared is not None and declared.group(1) != found.group(1):
+        raise BundleError(
+            f"{part.label}: {part.version_file} says {found.group(1)}, "
+            f"pyproject.toml says {declared.group(1)} - make them agree"
+        )
+    return found.group(1)
 
 
-def contents() -> list[tuple[str, Path]]:
-    """Every file that goes in, as (name inside the archive, path on disk)."""
-    packages = [
-        ("netmapper", ROOT / "src" / "netmapper"),
-        *((name, library(name)) for name in LIBRARIES),
-    ]
-    files: list[tuple[str, Path]] = []
-    for name, directory in packages:
-        if not directory.is_dir():
-            raise SystemExit(f"no {name} to bundle: {directory} is not there")
-        for path in sorted(directory.rglob("*")):
-            if wanted(path):
-                files.append((f"{name}/{path.relative_to(directory).as_posix()}", path))
-    return sorted(files)
+def pack(files: list[tuple[Path, str]]) -> bytes:
+    """A tar.gz of (path on disk, name in the bundle). Deterministic: no dates, no owners,
+    so the same contents always give the same bytes and the same checksum."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for path, name in files:
+            data = path.read_bytes()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o755 if path.stat().st_mode & 0o111 else 0o644
+            tar.addfile(info, io.BytesIO(data))
+    return gzip.compress(buf.getvalue(), compresslevel=9, mtime=0)
 
 
-def build(out: Path) -> Path:
-    out.parent.mkdir(parents=True, exist_ok=True)
-    payload = out.with_suffix(".zip.tmp")
-    with zipfile.ZipFile(payload, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for name, path in contents():
-            info = zipfile.ZipInfo(name, date_time=TIMESTAMP)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o644 << 16
-            archive.writestr(info, path.read_bytes())
-        entry = zipfile.ZipInfo("__main__.py", date_time=TIMESTAMP)
-        entry.compress_type = zipfile.ZIP_DEFLATED
-        entry.external_attr = 0o644 << 16
-        archive.writestr(entry, MAIN)
+def render(name: str, version: str, title: str, raw: bytes) -> str:
+    """The extractor script with everything filled in."""
+    payload = base64.b64encode(raw).decode("ascii")
+    values = {
+        "TITLE": title,
+        "NAME": name,
+        "FOLDER": FOLDER,
+        "VERSION": version,
+        "VERSION_FILE": PARTS[0].version_file,
+        "MANIFEST": f".{FOLDER}-files",
+        "CREATED": time.strftime("%Y-%m-%d %H:%M"),
+        "SHA256": hashlib.sha256(raw).hexdigest(),
+        "SITE_FILES": repr(SITE_FILES),
+        "REQUIRES": repr(REQUIRES),
+        "INSTALL": repr(INSTALL),
+        "EXAMPLES": repr(EXAMPLES),
+        "NEEDS": repr(NEEDS),
+        "CHECK": CHECK,
+        "NOTES": repr(NOTES),
+    }
+    text = EXTRACTOR
+    for key, value in values.items():
+        text = text.replace(f"@@{key}@@", value)
+    lines = (payload[i : i + _PAYLOAD_LINE] for i in range(0, len(payload), _PAYLOAD_LINE))
+    return text.replace("@@PAYLOAD@@", "\n".join(lines))
 
-    out.write_bytes(SHEBANG + payload.read_bytes())
-    payload.unlink()
-    out.chmod(0o755)
+
+def existing_sha(path: Path) -> str | None:
+    """The checksum recorded in a bundle that is already there, or None."""
+    try:
+        head = path.read_text(encoding="ascii", errors="replace")[:8192]
+    except OSError:
+        return None
+    found = re.search(r'^SHA256 = "([0-9a-f]+)"', head, re.MULTILINE)
+    return found.group(1) if found else None
+
+
+def build(out_dir: Path, force: bool = False) -> Path:
+    """Write the bundle; returns its path."""
+    files: list[tuple[Path, str]] = []
+    versions = []
+    for part in PARTS:
+        versions.append((part.label, part_version(part)))
+        files += [(part.root / n, part.prefix + n) for n in part_files(part)]
+    version = versions[0][1]
+    name = (
+        "-".join([f"{FOLDER}-bundle-{version}", *(f"{label}-{ver}" for label, ver in versions[1:])])
+        + ".py"
+    )
+    title = " + ".join(f"{label} {ver}" for label, ver in versions)
+    raw = pack(files)
+    digest = hashlib.sha256(raw).hexdigest()
+    out = out_dir / name
+    old = existing_sha(out)
+    if old == digest:
+        print(f"{out} is already up to date (same contents).")
+        return out
+    if old and not force:
+        raise BundleError(
+            f"{out} exists already with DIFFERENT contents. Two bundles must never share "
+            f"a name - someone would install the wrong one. Bump __version__ in "
+            f"{PARTS[0].version_file} and pyproject.toml (now {version}), then build "
+            f"again. --force overrides."
+        )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    text = render(name, version, title, raw)
+    out.write_text(text, encoding="ascii", newline="\n")
+    print(f"{title}: {len(files)} files -> {out} ({(len(text) + 1023) // 1024} KB)")
+    print(f"SHA-256 of the contents: {digest}")
     return out
 
 
-# ----------------------------------------------------------- the mailable form
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="replace a bundle of the same name with different contents",
+    )
+    parser.add_argument(
+        "--out", type=Path, default=ROOT / "dist", help="where to write the bundle (default: dist/)"
+    )
+    args = parser.parse_args(argv)
+    try:
+        build(args.out, force=args.force)
+    except BundleError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
-# A zipapp is a zip, and a zip is what a mail gateway strips. This is the same
-# bundle as plain ASCII: a base64 payload inside a small extractor that checks a
-# SHA-256 and writes `netmapper.pyz` out. The shape is TRuffle's
-# `tools/make-bundle.py`, which solved this first for that tool.
-#
-# Two deliberate differences from TRuffle's. This carries the zipapp rather than
-# the source tree, because netmapper's delivery is one runnable file and not a
-# folder - so there is nothing to merge, nothing to delete and no manifest to
-# keep. And there is no build time in it: the bundle is a function of its
-# contents and nothing else, so two people building from one commit get the same
-# bytes, which is what makes "is this the one we tested?" a question `cmp` can
-# answer (0019).
-EXTRACTOR = '''\
-#!/usr/bin/env python3
-"""netmapper %(version)s - self-extracting bundle. No install, no network.
 
-    python3 %(name)s              write netmapper.pyz here
-    python3 %(name)s /srv/net     write it there
-    python3 %(name)s --list       show what is inside and stop
+# The self-extracting script. Kept to Python 3.8 and the standard library: it is the
+# one thing that has to run on a machine where nothing is installed yet.
+EXTRACTOR = r'''#!/usr/bin/env python3
+"""@@TITLE@@ - self-extracting bundle, created @@CREATED@@.
 
-Then:   python3 netmapper.pyz plan <seed>
+    python3 @@NAME@@
+        inside a folder that already holds @@FOLDER@@ (e.g. its git checkout): update
+        it in place; anywhere else: unpack into a new folder ./@@FOLDER@@
+    python3 @@NAME@@ TARGET_DIR
+        unpack / update exactly there
+    python3 @@NAME@@ --list
+        show the contents only
 
-The payload is base64 of the zipapp, checked against the SHA-256 below, so a
-mail client that mangled this file is caught before anything is written. This
-part is standard library and runs on any Python 3; the version netmapper itself
-needs is checked by the zipapp, once this has put it on disk.
+Files a newer version no longer has are removed - but only files a bundle installed
+(listed in @@MANIFEST@@). .git, .venv, netmapper.toml, plans/, runs/ and any other file
+of yours are never touched. Python 3.8+, standard library only.
 """
 import base64
 import hashlib
 import io
 import os
+import re
 import sys
-import zipfile
+import tarfile
 
-SHA256 = "%(sha256)s"
-VERSION = "%(version)s"
-NAME = "netmapper.pyz"
+FOLDER = "@@FOLDER@@"
+VERSION = "@@VERSION@@"
+SHA256 = "@@SHA256@@"
+MANIFEST = "@@MANIFEST@@"
+VERSION_FILE = "@@VERSION_FILE@@"
+SITE_FILES = re.compile(@@SITE_FILES@@)
+REQUIRES = @@REQUIRES@@
+INSTALL = @@INSTALL@@
+EXAMPLES = @@EXAMPLES@@
+NEEDS = @@NEEDS@@
+CHECK = "@@CHECK@@"
+NOTES = @@NOTES@@
+# a change to one of these means: run the pip steps again
+DEPENDENCY_FILES = re.compile(r"(^|/)(pyproject\.toml|(requirements|constraints)[^/]*\.txt)$")
 PAYLOAD = """
-%(payload)s
+@@PAYLOAD@@
 """
 
 
-def unpacked():
-    """The payload, or a message saying the file did not survive the trip."""
+def safe(name):
+    """A plain relative name inside the target that is not a site file."""
+    parts = name.split("/")
+    return (bool(name) and not name.startswith("/") and "\\" not in name
+            and ".." not in parts and name != MANIFEST and not SITE_FILES.search(name))
+
+
+def installed_version(folder):
+    """The version already in that folder, or None when there is none."""
+    try:
+        with open(os.path.join(folder, *VERSION_FILE.split("/")), encoding="utf-8") as f:
+            found = re.search(r'^__version__ = "([^"]+)"', f.read(), re.M)
+    except OSError:
+        return None
+    return found.group(1) if found else "?"
+
+
+def as_numbers(version):
+    return [int(p) if p.isdigit() else 0 for p in re.split(r"[._-]", version or "")]
+
+
+def read_payload():
     raw = base64.b64decode("".join(PAYLOAD.split()))
-    actual = hashlib.sha256(raw).hexdigest()
-    if actual != SHA256:
-        sys.exit(
-            "ERROR: this bundle is damaged - the checksum does not match.\\n"
-            "       expected %%s\\n"
-            "       got      %%s\\n"
-            "       Ask for it again, and save the attachment rather than copying the text."
-            %% (SHA256, actual)
-        )
-    return raw
+    if hashlib.sha256(raw).hexdigest() != SHA256:
+        sys.exit("ERROR: the bundle is damaged (checksum mismatch) - nothing was written. "
+                 "Please send it again.")
+    tar = tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz")
+    members = tar.getmembers()
+    for m in members:                       # only plain files with safe, relative names
+        if not m.isfile() or not safe(m.name):
+            sys.exit("ERROR: unexpected entry %r in the bundle - nothing was written." % m.name)
+    return tar, members
 
 
-def listing(raw):
-    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-        entries = sorted(archive.infolist(), key=lambda entry: entry.filename)
-        for entry in entries:
-            print("%%8d  %%s" %% (entry.file_size, entry.filename))
-    print("")
-    print("netmapper %%s, %%d files, SHA-256 %%s" %% (VERSION, len(entries), SHA256))
+def choose_target(argv):
+    if len(argv) > 1:
+        return os.path.abspath(argv[1])
+    if installed_version(os.getcwd()):
+        return os.getcwd()                  # run inside an existing copy: update it in place
+    return os.path.abspath(FOLDER)
+
+
+def confirm_downgrade(here):
+    print("  WARNING: %s is already installed there - this bundle is OLDER (%s)." % (here, VERSION))
+    try:
+        answer = input("  Install the older version anyway? [y/N] ")
+    except EOFError:
+        answer = ""
+    return answer.strip().lower() == "y"
+
+
+def write_files(tar, members, target):
+    """Write what differs; returns the names that were created or updated."""
+    changed = []
+    for m in members:
+        path = os.path.join(target, *m.name.split("/"))
+        data = tar.extractfile(m).read()
+        try:
+            with open(path, "rb") as f:
+                same = f.read() == data
+        except OSError:
+            same = None                     # a new file
+        if not same:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as out:
+                out.write(data)
+            print("  %s %s" % ("updated" if same is False else "created", m.name))
+            changed.append(m.name)
+        os.chmod(path, 0o755 if m.mode & 0o111 else 0o644)
+    return changed
+
+
+def remove_dropped(target, names):
+    """Remove what an earlier bundle installed and this one no longer has."""
+    try:
+        with open(os.path.join(target, MANIFEST), encoding="utf-8") as f:
+            previous = set(line.strip() for line in f if safe(line.strip()))
+    except OSError:
+        previous = set()
+    for name in sorted(previous - names):
+        path = os.path.join(target, *name.split("/"))
+        if os.path.isfile(path):
+            os.remove(path)
+            print("  removed %s" % name)
+            folder = os.path.dirname(path)
+            while folder != target and not os.listdir(folder):
+                os.rmdir(folder)
+                folder = os.path.dirname(folder)
+    with open(os.path.join(target, MANIFEST), "w", encoding="utf-8") as f:
+        f.write("".join(n + "\n" for n in sorted(names)))
+
+
+def library_here(target, package, repository):
+    """Is the library this tool needs reachable from that folder?
+
+    Installed for this interpreter, or unpacked as a sibling of the target - which is
+    where that project's own bundle puts it. Said rather than assumed, because it is
+    deliberately not in here.
+    """
+    try:
+        import importlib.util
+        if importlib.util.find_spec(package) is not None:
+            return "installed"
+    except ImportError:
+        pass
+    beside = os.path.join(os.path.dirname(os.path.abspath(target)), repository, "src", package)
+    return "beside it" if os.path.isdir(beside) else None
+
+
+def next_steps(target, changed):
+    python = "python%d.%d" % REQUIRES
+    if sys.version_info[:2] < REQUIRES:
+        print("Python:  this python3 is %d.%d; netmapper needs %d.%d or newer - start it with"
+              " that one (e.g. %s %s/netmapper)."
+              % (sys.version_info[0], sys.version_info[1], REQUIRES[0], REQUIRES[1],
+                 python, target))
+    if INSTALL:
+        steps = ["         .venv/bin/pip install %s" % step for step in INSTALL]
+        if not os.path.isdir(os.path.join(target, ".venv")):
+            print("Install: cd %s" % target)
+            print("         %s -m venv .venv" % python)
+            print("\n".join(steps))
+        elif any(DEPENDENCY_FILES.search(n) for n in changed):
+            print("Update:  the dependencies changed - cd %s, then" % target)
+            print("\n".join(steps))
+    else:
+        print("Install: nothing to install - ./netmapper puts src/ on the path itself.")
+    package, repository = NEEDS
+    where = library_here(target, package, repository)
+    if where:
+        print("Library: %s found (%s). Nothing else is needed to read a stored run."
+              % (repository, where))
+    else:
+        print("Library: %s is NOT here, and netmapper parses nothing without it." % repository)
+        print("         It is a separate repository with a bundle of its own: unpack")
+        print("         %s-bundle-<version>.py next to %s, so that" % (repository, target))
+        print("         %s/src/%s exists - or install it with pip."
+              % (os.path.join(os.path.dirname(os.path.abspath(target)), repository), package))
+    for site, example in EXAMPLES:
+        if not os.path.exists(os.path.join(target, site)) \
+                and os.path.exists(os.path.join(target, example)):
+            print("Config:  cd %s && cp %s %s   (optional: site names, pace)"
+                  % (target, example, site))
+    if os.path.isdir(os.path.join(target, ".git")):
+        print("Git:     cd %s && git status   (then commit + push as usual)" % target)
+    for line in NOTES:
+        print(line)
+    print("Check:   cd %s && %s" % (target, CHECK))
+    print("Run:     cd %s && ./netmapper plan <seed>" % target)
 
 
 def main(argv):
-    raw = unpacked()
-    if argv[1:2] == ["--list"]:
-        listing(raw)
-        return 0
-
-    target = os.path.abspath(argv[1]) if len(argv) > 1 else os.getcwd()
-    if not os.path.isdir(target):
-        sys.exit("ERROR: %%s is not a directory." %% target)
-    path = os.path.join(target, NAME)
-
-    was = ""
-    if os.path.isfile(path):
-        with open(path, "rb") as handle:
-            was = hashlib.sha256(handle.read()).hexdigest()
-    if was == SHA256:
-        print("netmapper %%s is already at %%s, unchanged." %% (VERSION, path))
-        return 0
-
-    with open(path, "wb") as handle:
-        handle.write(raw)
-    os.chmod(path, 0o755)
-    print("netmapper %%s -> %%s%%s" %% (VERSION, path, "   (replaced)" if was else ""))
-    print("SHA-256 %%s" %% SHA256)
-    print("")
-    print("Next:  python3 %%s plan <seed>" %% path)
-    print("       python3 %%s --help" %% path)
-    return 0
+    tar, members = read_payload()
+    with tar:
+        if argv[1:2] == ["--list"]:
+            for m in members:
+                print("%8d  %s" % (m.size, m.name))
+            return
+        target = choose_target(argv)
+        here = installed_version(target)
+        print("@@TITLE@@ -> %s%s\n" % (target, "   (replacing %s)" % here if here else ""))
+        if here and as_numbers(here) > as_numbers(VERSION) and not confirm_downgrade(here):
+            print("  Nothing changed.")
+            return
+        changed = write_files(tar, members, target)
+    names = set(m.name for m in members)
+    remove_dropped(target, names)
+    unchanged = len(members) - len(changed)
+    if unchanged:
+        print("  %d file(s) unchanged" % unchanged)
+    print("\n@@TITLE@@ is in %s\n" % target)
+    next_steps(target, changed)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    main(sys.argv)
 '''
 
 
-def mailable(bundle: bytes, name: str) -> str:
-    """The self-extracting text file: a function of the bundle and nothing else."""
-    payload = base64.b64encode(bundle).decode("ascii")
-    return EXTRACTOR % {
-        "version": version(),
-        "name": name,
-        "sha256": hashlib.sha256(bundle).hexdigest(),
-        "payload": "\n".join(payload[at : at + 76] for at in range(0, len(payload), 76)),
-    }
-
-
-def recorded_sha(path: Path) -> str:
-    """The SHA-256 inside a mailable bundle already on disk, or empty if there is none."""
-    try:
-        head = path.read_text(encoding="ascii", errors="replace")[:4096]
-    except OSError:
-        return ""
-    found = re.search(r'^SHA256 = "([0-9a-f]+)"', head, re.MULTILINE)
-    return found.group(1) if found else ""
-
-
-def write_mailable(bundle: Path, out: Path, *, force: bool) -> int:
-    """Wrap the zipapp, refusing to put two different builds under one name.
-
-    Two bundles with the same file name is how somebody installs the one they
-    did not mean to, and a version number in the name is only a promise if
-    building twice cannot quietly break it. Same contents: nothing to do.
-    """
-    raw = bundle.read_bytes()
-    text = mailable(raw, out.name)
-    digest = hashlib.sha256(raw).hexdigest()
-    was = recorded_sha(out)
-    if was and was == digest:
-        print(f"{out} is already up to date (same contents).")
-        return 0
-    if was and not force:
-        print(
-            f"ERROR: {out} exists and holds a DIFFERENT build.",
-            "       Two bundles must never share a name - somebody would install the wrong one.",
-            f"       Bump version in pyproject.toml (now {version()}), or pass --force.",
-            sep="\n",
-            file=sys.stderr,
-        )
-        return 1
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(text, encoding="ascii", newline="\n")
-    size = len(text.encode("ascii"))
-    print(f"{out}  ({size // 1024} KiB of plain text, mailable)")
-    print(f"on the far side:  python3 {out.name}")
-    return 0
-
-
-def check(bundle: Path) -> int:
-    """Run the bundle the way the jump host will, and print what it says."""
-    done = subprocess.run(  # our own file, our own interpreter
-        [sys.executable, str(bundle), "--version"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    print((done.stdout + done.stderr).strip())
-    return done.returncode
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--out", type=Path, help="where to write the bundle")
-    parser.add_argument("--check", action="store_true", help="run --version from the bundle")
-    parser.add_argument(
-        "--mail",
-        action="store_true",
-        help="also write the self-extracting .py, for a host reached only by mail",
-    )
-    parser.add_argument(
-        "--force", action="store_true", help="overwrite a mailable bundle of the same name"
-    )
-    args = parser.parse_args(argv)
-
-    out = args.out or ROOT / "dist" / f"netmapper-{version()}.pyz"
-    bundle = build(out)
-    size = bundle.stat().st_size
-    print(f"{bundle}  ({size // 1024} KiB, {len(contents()) + 1} files)")
-    print("copy it over, then: python3 netmapper.pyz plan <seed>")
-
-    if args.mail:
-        letter = out.with_name(f"netmapper-bundle-{version()}.py")
-        failed = write_mailable(bundle, letter, force=args.force)
-        if failed:
-            return failed
-    return check(bundle) if args.check else 0
-
-
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Run netmapper out of this folder, with nothing installed.
+
+    ./netmapper plan 10.99.0.11
+    ./netmapper --help
+
+This is how the bundle is meant to be run (0033): unpack the repository on the
+jump host and start it from here. No `pip install`, no entry point on the PATH,
+no virtualenv - because on the hosts this tool exists for, `pip install` is a
+ticket and an outbound connection to an index is not going to happen.
+
+Two things happen here before `netmapper.cli` is handed the arguments, and both
+are in this file rather than inside the package because this is the one file
+that has to be parseable by whatever `python3` the host happens to have.
+
+*The Python floor.* netmapper needs 3.11. On 3.9 the first thing to fail is an
+import of `StrEnum`, and `ImportError: cannot import name 'StrEnum'` is not a
+thing to hand somebody at two in the morning.
+
+*fabric-weft.* netmapper parses nothing and opens no session without it (0004,
+0024), and this bundle does not carry it: it is a separate repository with a
+bundle of its own (0033). So it is looked for where it actually is - installed,
+or unpacked as a sibling of this folder - and if it is in neither place, that is
+one sentence from here rather than a traceback out of an import three modules
+deep.
+
+`python3 -m netmapper` still works wherever `src/` is on the path. This is the
+same thing with the path setting already done.
+"""
+
+import os
+import sys
+
+MINIMUM = (3, 11)
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Where fabric-weft's own bundle lands when it is unpacked beside this one: the
+# repository's folder name first, then the library's, because people rename it.
+SIBLINGS = ("fabric-engine-parser", "fabric-weft")
+
+if sys.version_info < MINIMUM:
+    sys.stderr.write(
+        "netmapper needs Python %d.%d or newer; this is %s.\n"
+        "Try another interpreter on this host, e.g. python%d.%d %s ...\n"
+        % (
+            MINIMUM[0],
+            MINIMUM[1],
+            sys.version.split()[0],
+            MINIMUM[0],
+            MINIMUM[1],
+            os.path.basename(__file__),
+        )
+    )
+    sys.exit(2)
+
+sys.path.insert(0, os.path.join(HERE, "src"))
+
+# Appended rather than inserted: an installed fabric-weft wins over one lying
+# next to us, because that is the one the host's own tooling knows about.
+for _name in SIBLINGS:
+    _src = os.path.join(os.path.dirname(HERE), _name, "src")
+    if os.path.isdir(os.path.join(_src, "fabric_weft")):
+        sys.path.append(_src)
+        break
+
+try:
+    from netmapper.cli import main
+except ImportError as exc:
+    if "fabric_weft" not in str(exc):
+        raise
+    sys.stderr.write(
+        "netmapper needs fabric-weft, and it is neither installed nor beside this folder.\n"
+        "It is a separate repository with a bundle of its own: unpack\n"
+        "fabric-engine-parser-bundle-<version>.py next to %s, so that\n"
+        "../fabric-engine-parser/src/fabric_weft exists - or install it with pip.\n"
+        "netmapper parses nothing and opens no session without it (decisions 0004, 0024).\n"
+        % os.path.basename(HERE)
+    )
+    sys.exit(2)
+
+if __name__ == "__main__":
+    sys.exit(main())

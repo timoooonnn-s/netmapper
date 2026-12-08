@@ -35,16 +35,29 @@ pip install -e '../fabric-engine-parser[session]'
 Without it, everything that needs no device still works - reading a stored run,
 drift, re-rendering - and `plan` says in one sentence what to install.
 
-**Onto a jump host that cannot install anything**, one file copied over:
+**Onto a jump host that cannot install anything**, one text file copied or
+mailed over:
 
 ```bash
 python3 tools/make-bundle.py
 ```
 
-That writes `dist/netmapper-<version>.pyz`; copy it over and run
-`python3 netmapper.pyz plan <switch>`. For a host you can only reach by mail,
-`--mail` writes the same bundle as plain ASCII that extracts itself.
-[REFERENCE](docs/REFERENCE.md#the-bundle) has both forms in full.
+That writes `dist/netmapper-bundle-<version>.py` - plain ASCII, a checksum
+inside, no zip for a gateway to strip. Move it to the host and run it there:
+
+```bash
+python3 netmapper-bundle-<version>.py
+```
+
+It rebuilds this repository into `./netmapper` and tells you the next command.
+Nothing to install: `./netmapper plan <switch>` puts `src/` on the path itself.
+Run a newer bundle in the same folder to update it. Same shape as TRuffle's and
+fabric-weft's bundles (0033).
+
+fabric-weft is **not** in that bundle - it is a separate repository with a
+bundle of its own. Unpack it next to netmapper's folder, or install it;
+netmapper's unpacker says which of the two the host is in.
+[REFERENCE](docs/REFERENCE.md#the-bundle) has it in full.
 
 ## Credentials
 

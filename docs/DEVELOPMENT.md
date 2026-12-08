@@ -60,8 +60,11 @@ Four kinds of test, and the distinction matters:
   shape - a tier laid out as one row of thirty, a canvas six times wider than
   it is tall. It also holds a wall-clock budget, loose enough not to flap and
   tight enough to catch an accidental quadratic.
-- **The bundle**, `tests/test_bundle.py`: builds the zipapp, runs it, extracts
-  the mailable form and compares the bytes.
+- **The bundle**, `tests/test_bundle.py`: builds it, unpacks it into a clean
+  directory, runs the launcher out of what landed, and checks the things that
+  make it trustworthy - that no file of fabric-weft's is in it, that two builds
+  are the same bytes, that an update removes what was dropped and leaves the
+  site's own files alone, and that a reflowed file is refused (0033).
 
 Without the fabric-weft checkout, the tests that need a switch's output skip
 rather than fail. None of them need an SSH stack, a switch, or the session layer
@@ -94,7 +97,8 @@ netmapper/
 │   ├── locate.py               # find
 │   ├── drift.py  rules.py  store.py  anonymize.py  oui.py
 │   └── render/                 # html.py, drawio.py, svg.py, term.py
-├── tools/make-bundle.py        # the one-file zipapp, and its mailable form
+├── netmapper                   # the launcher: run an unpacked copy, no install
+├── tools/make-bundle.py        # the one self-extracting file that rebuilds this tree
 ├── docs/decisions/             # one numbered record per decision
 └── tests/
 ```
@@ -179,14 +183,29 @@ the meantime so nothing is blocked waiting for an answer.
 ## Building the bundle
 
 ```bash
-python3 tools/make-bundle.py --mail --check
+python3 tools/make-bundle.py
 ```
 
-`--check` runs `--version` out of the built zipapp; `--mail` also writes the
-self-extracting ASCII form. Both are a function of the contents and nothing
-else - no build time, no host name - so the same commit gives the same bytes.
-Two different builds will not share a file name: the tool refuses rather than
-overwrite, and tells you to bump the version in `pyproject.toml`.
+One self-extracting text file in `dist/`, carrying this repository's git-tracked
+tree and nothing else - fabric-weft has its own bundle in its own repository
+(0033). It is a function of the contents alone - no build time, no host name -
+so the same commit gives the same bytes. Two different builds will not share a
+file name: it refuses rather than overwrite, and tells you to bump `__version__`
+in `src/netmapper/__init__.py`, which has to agree with `pyproject.toml`.
+
+Commit before building: only tracked files are packed, and anything uncommitted
+or untracked is listed as it is skipped. `--out DIR` writes somewhere else,
+`--force` replaces a bundle of the same name.
+
+The configuration block at the top of the file is the only part that differs
+from fabric-weft's bundler - the same `Part`, `SITE_FILES`, `EXAMPLES`, `NOTES`
+machinery - so a fix to one is a fix worth carrying to the other.
+
+`./netmapper`, the launcher, is the one file in here that is **not** checked by
+ruff and mypy: it has no `.py` extension, on purpose, because it has to stay
+parseable by a Python 3.8 that will reject the rest of this code. What holds it
+honest is `tests/test_bundle.py`, which runs it out of an unpacked bundle, on an
+old interpreter, and without fabric-weft.
 
 ## Out of scope, permanently
 

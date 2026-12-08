@@ -48,7 +48,7 @@ Two things keep it worth running between audits:
 | Transport | SSH only. ICMP to tell down from unreadable. No SNMP. (0002) |
 | Parsing | From fabric-weft. None here. (0004) |
 | Sessions | From `fabric_weft.session`, with its read-only guard. None here. (0017, 0024) |
-| Delivery | `pip install -e .`, or the one-file bundle for a jump host |
+| Delivery | `pip install -e .`, or one self-extracting text file that rebuilds this repository on a jump host (0033) |
 | Credentials | Env or `getpass`. Never on disk. Runs as a person, never scheduled. (0021) |
 | Output | One file per artifact, carried to a Windows notebook by share or download. (0019) |
 | Storage | One JSON snapshot per run. No database. |
@@ -224,7 +224,8 @@ netmapper/
 │   ├── oui.py                  # offline vendor lookup
 │   ├── anonymize.py
 │   └── render/                 # html.py, drawio.py, svg.py, term.py
-├── tools/make-bundle.py        # the one-file zipapp, and its mailable form
+├── netmapper                   # the launcher: run an unpacked copy, no install
+├── tools/make-bundle.py        # the one self-extracting file that rebuilds this tree
 ├── docs/decisions/
 └── tests/                      # replayed captures, a plan built by hand, and a 168-node estate
 ```

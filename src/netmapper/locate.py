@@ -28,15 +28,18 @@ from dataclasses import dataclass, field
 import fabric_weft as weft
 
 from .collect import DialFailed, Dialler
+from .commands import Catalogue
 from .model import Device, Plan, Sighting, Status, normalize_mac, short_name
 from .platforms.base import collect_steps
+from .platforms.fabric_engine import DEFAULTS as FABRIC_ENGINE_COMMANDS
+from .platforms.fabric_engine import KEY as FABRIC_ENGINE
 
 # What is asked, and in which order. ARP only when there is an address to turn
 # into a MAC; the two FDBs always, because a MAC can be in a VLAN or in an
-# L2 VSN and which one it is is exactly what nobody knows up front.
-ARP = ("arp", "show ip arp")
-VLAN_FDB = ("vlan_fdb", "show vlan mac-address-entry")
-ISID_FDB = ("isid_fdb", "show i-sid mac-address-entry")
+# L2 VSN and which one it is is exactly what nobody knows up front. The text of
+# each is in the Fabric Engine catalogue, so `commands.toml` can correct it
+# without touching this (0035).
+ARP, VLAN_FDB, ISID_FDB = "arp", "vlan_fdb", "isid_fdb"
 
 SELF = "self"  # the switch's own address, not something attached to it
 
@@ -82,6 +85,7 @@ class Locator:
     max_sessions: int = 10  # a find is not a sweep (0021)
     pace: float = 0.0
     resolve_names: bool = True  # turn a host name into an address with the system resolver
+    commands: Catalogue = field(default_factory=Catalogue)
 
     def find(self, reference: str, *, start: str = "") -> Answer:
         answer = Answer(reference=reference.strip())
@@ -183,8 +187,8 @@ class Locator:
         # have is a note on the answer, not a problem on the plan.
         scratch = Device(id=device.id)
         try:
-            steps = [] if answer.mac else [ARP]
-            output = collect_steps(runner, scratch, [*steps, VLAN_FDB, ISID_FDB])
+            wanted = ([] if answer.mac else [ARP]) + [VLAN_FDB, ISID_FDB]
+            output = collect_steps(runner, scratch, self._commands(wanted))
             answer.notes.extend(f"{device.label}: {problem}" for problem in scratch.problems)
             if not answer.mac:
                 self._mac_from_arp(output.get("arp", ""), answer)
@@ -193,6 +197,19 @@ class Locator:
             return self._from_fdb(device, answer, output)
         finally:
             runner.close()
+
+    def _commands(self, labels: list[str]) -> list[tuple[str, str]]:
+        """`(label, command)` for the volatile tables, as configured (0035).
+
+        Fabric Engine's catalogue, because these are Fabric Engine commands:
+        `show i-sid mac-address-entry` is not a thing on anything else. A find
+        asks whatever device the fabric pointed it at, which is a gap worth
+        knowing about and is not this change's to close.
+        """
+        return [
+            (label, self.commands.command(FABRIC_ENGINE, FABRIC_ENGINE_COMMANDS, label))
+            for label in labels
+        ]
 
     def _mac_from_arp(self, text: str, answer: Answer) -> None:
         for entry in weft.parse_arp_entries(text).records:

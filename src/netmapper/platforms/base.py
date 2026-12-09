@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
+from ..commands import Defaults
 from ..model import Device, Source
 
 
@@ -96,8 +97,13 @@ class Platform(Protocol):
     netmiko_device_type: str
     # The one command that makes this family introduce itself. `collect` runs it
     # to find out what it has dialled, so it must be cheap, read-only, and
-    # answerable before anything is known about the box (0032).
+    # answerable before anything is known about the box (0032). An instance
+    # attribute, not a constant: `commands.toml` may correct it (0035).
     probe: str
+    # Every command this platform knows how to send, as the code ships them,
+    # labelled. The labels are the contract - each feeds one parser - and the
+    # text is what a file may override (0035).
+    defaults: Defaults
 
     def identifies(self, banner: str) -> bool:
         """True when this platform recognises itself in a probe's reply.

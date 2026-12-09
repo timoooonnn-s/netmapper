@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 
 from ..drift import Drift
-from ..layers import speed_word
+from ..layers import guessed_role, speed_word
 from ..locate import Answer
 from ..model import Device, Finding, Plan, Status
 from ..site import Placement
@@ -80,7 +80,7 @@ def _device_lines(devices: Sequence[Device]) -> list[str]:
 
 def _device_words(device: Device) -> str:
     if device.status is not Status.READ:
-        known = device.vendor or device.model or device.description or ""
+        known = guessed_role(device) or device.vendor or device.model or device.description
         return f"{device.status}{' - ' + known if known else ''}"
     parts = [device.model, device.release]
     if device.nickname:

@@ -161,6 +161,20 @@ is already open, and only a family that wants a different netmiko profile costs
 a second login - exactly one, counted against the same session budget as
 everything else (0028).
 
+**What is sent is a file; what parses it is not** (0035). Every command is a
+`(label, command)` pair: the label binds one parser and is fixed, the text is a
+default that `commands.toml` overrides per platform, per label and per software
+release. `netmapper commands` prints the lot as that file. Identity is therefore
+read first and alone - the release it answers with is what picks the commands
+for everything after it - at no extra round trip, because identity was always
+first and the probe has already run it. Every command, shipped or configured,
+must start with `show` or `display`: the third lock on read-only (0002), on the
+one door this opens.
+
+So a vendor is two halves, deliberately: a parser in fabric-weft plus a platform
+module here, which is code and needs captures - and its commands, which are
+somebody else's knowledge and are a file.
+
 EXOS, FortiGate and Check Point are not supported. (0011)
 
 ## 7. Drift and findings
@@ -206,9 +220,12 @@ either way, because the routes live in `run.json` alone.
 netmapper/
 ├── pyproject.toml
 ├── netmapper.toml.example
+├── commands.toml.example
 ├── src/netmapper/
-│   ├── cli.py                  # plan / find / drift / runs / show
+│   ├── cli.py                  # plan / find / drift / runs / show / commands
 │   ├── config.py               # netmapper.toml, and credentials that never touch it
+│   ├── commands.py             # commands.toml: what is sent, per platform and release (0035)
+│   ├── names.py                # host name patterns: what a name says, who may be dialled (0034)
 │   ├── dial.py                 # the adapter onto fabric_weft.session; ICMP here (0024)
 │   ├── model.py                # devices, links, evidence, findings
 │   ├── collect.py              # the four stages of section 3

@@ -245,6 +245,9 @@ def test_the_sites_own_files_survive_an_update(bundle: Path, tmp_path: Path) -> 
     _unpack(bundle, target)
     config = target / "netmapper.toml"
     config.write_text('seed = "10.99.0.11"\n')
+    # The commands somebody corrected for their own gear are theirs too (0035).
+    commands = target / "commands.toml"
+    commands.write_text('[boss.steps]\ninterfaces = "show interfaces all"\n')
     (target / "plans").mkdir()
     plan = target / "plans" / "run.json"
     plan.write_text("{}")
@@ -252,6 +255,7 @@ def test_the_sites_own_files_survive_an_update(bundle: Path, tmp_path: Path) -> 
     done = _unpack(bundle, target)
     assert done.returncode == 0
     assert config.read_text() == 'seed = "10.99.0.11"\n'
+    assert commands.read_text() == '[boss.steps]\ninterfaces = "show interfaces all"\n'
     assert plan.read_text() == "{}"
 
 

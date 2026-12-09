@@ -20,11 +20,11 @@ state twice and the axes differ.
 
 from __future__ import annotations
 
-import fnmatch
 import re
 from dataclasses import dataclass, field
 
 from .model import Device, short_name
+from .names import Pattern, parse_patterns
 
 UNNAMED = "unplaced"
 SEGMENT = re.compile(r"[-_.]")
@@ -32,13 +32,22 @@ SEGMENT = re.compile(r"[-_.]")
 
 @dataclass(frozen=True)
 class SitePattern:
-    """One configured site: a label, and the name patterns that belong to it."""
+    """One configured site: a label, and the name patterns that belong to it.
+
+    The patterns are `names.Pattern`, the same dialect as `[roles]` and
+    `[dial]` - one file, one way of writing a host name pattern (0034).
+    """
 
     name: str
-    patterns: tuple[str, ...] = ()
+    patterns: tuple[Pattern, ...] = ()
+
+    @classmethod
+    def of(cls, name: str, *patterns: str) -> SitePattern:
+        """`SitePattern.of("Lab", "fe-0*")` - for tests and for callers with text."""
+        return cls(name=name, patterns=parse_patterns(patterns))
 
     def matches(self, device_name: str) -> bool:
-        return any(fnmatch.fnmatch(device_name, p.lower()) for p in self.patterns)
+        return any(pattern.matches(device_name) for pattern in self.patterns)
 
 
 @dataclass

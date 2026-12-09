@@ -34,6 +34,7 @@ from typing import Any, TypeVar
 
 import fabric_weft as weft
 
+from ..commands import Catalogue, Defaults
 from ..model import Bundle, Device, Port, Role, Route, Service, Source, Status, Vrf, normalize_mac
 from .base import Claim, Collected, FabricMember, Runner, collect_steps
 
@@ -57,32 +58,56 @@ NO_NEXT_HOP = frozenset({"", "0.0.0.0", "::", "*"})
 LOCAL_PROTOCOLS = frozenset({"loc", "local"})
 ZERO_MAC = "00:00:00:00:00:00"
 
-IDENTITY_STEPS: tuple[tuple[str, str], ...] = (("sys_info", "show sys-info"),)
-PORT_STEPS: tuple[tuple[str, str], ...] = (
-    ("port_names", "show interfaces gigabitEthernet name"),
-    ("port_interfaces", "show interfaces gigabitEthernet interface"),
-    ("mlt", "show mlt"),
-    ("smlt", "show smlt mlt"),
-    ("lacp", "show lacp interface"),
+# What this platform sends, as netmapper ships it. The labels are the contract -
+# each one feeds a particular fabric-weft parser - and the command text is a
+# default that `commands.toml` may override per release (0035). The groups exist
+# so that identity goes first: the release it answers with is what picks the
+# commands for everything after it.
+DEFAULTS = Defaults(
+    probe="show sys-info",
+    groups={
+        "identity": (("sys_info", "show sys-info"),),
+        "ports": (
+            ("port_names", "show interfaces gigabitEthernet name"),
+            ("port_interfaces", "show interfaces gigabitEthernet interface"),
+            ("mlt", "show mlt"),
+            ("smlt", "show smlt mlt"),
+            ("lacp", "show lacp interface"),
+        ),
+        "neighbours": (("lldp", "show lldp neighbor"),),
+        "fabric": (
+            ("isis", "show isis"),
+            ("spbm", "show isis spbm"),
+            ("adjacencies", "show isis adjacencies"),
+            ("vist", "show virtual-ist"),
+            ("isids", "show i-sid"),
+        ),
+        "routing": (
+            ("vrfs", "show ip vrf"),
+            ("ip_interfaces", "show ip interface"),
+            ("routes", "show ip route"),
+        ),
+        # Only on a device discovery wants the whole fabric from (decision 0006).
+        "fabric_wide": (
+            ("lsdb", "show isis lsdb"),
+            ("nicknames", "show isis spbm nick-name"),
+        ),
+        # Not a group `collect` ever runs: one command per routing instance the
+        # device turned out to have, so the platform formats it itself. `{vrf}`
+        # is replaced with the instance name.
+        "per_vrf": (("routes_vrf", "show ip route vrf {vrf}"),),
+        # `netmapper find` reads these live, every time, and stores nothing from
+        # them (0008, 0022). Also not a group `collect` runs - they are here so
+        # that every command netmapper can send is in one catalogue and one
+        # file (0035).
+        "locate": (
+            ("arp", "show ip arp"),
+            ("vlan_fdb", "show vlan mac-address-entry"),
+            ("isid_fdb", "show i-sid mac-address-entry"),
+        ),
+    },
 )
-NEIGHBOUR_STEPS: tuple[tuple[str, str], ...] = (("lldp", "show lldp neighbor"),)
-FABRIC_STEPS: tuple[tuple[str, str], ...] = (
-    ("isis", "show isis"),
-    ("spbm", "show isis spbm"),
-    ("adjacencies", "show isis adjacencies"),
-    ("vist", "show virtual-ist"),
-    ("isids", "show i-sid"),
-)
-ROUTING_STEPS: tuple[tuple[str, str], ...] = (
-    ("vrfs", "show ip vrf"),
-    ("ip_interfaces", "show ip interface"),
-    ("routes", "show ip route"),
-)
-# Only on a device discovery wants the whole fabric from (decision 0006).
-FABRIC_WIDE_STEPS: tuple[tuple[str, str], ...] = (
-    ("lsdb", "show isis lsdb"),
-    ("nicknames", "show isis spbm nick-name"),
-)
+AFTER_IDENTITY = ("ports", "neighbours", "fabric", "routing")
 
 DIGITS = re.compile(r"(\d+)")
 
@@ -104,7 +129,19 @@ class FabricEngine:
 
     key = KEY
     netmiko_device_type = "extreme_vsp"
-    probe = "show sys-info"
+    defaults = DEFAULTS
+
+    def __init__(self, commands: Catalogue | None = None) -> None:
+        self.commands = commands or Catalogue()
+        self.probe = self.commands.probe(KEY, DEFAULTS)
+
+    def _steps(self, *groups: str, release: str = "") -> tuple[tuple[str, str], ...]:
+        return self.commands.steps(KEY, DEFAULTS, *groups, release=release)
+
+    def _vrf_routes(self, vrf: str, release: str) -> str:
+        """The route table of one routing instance. `{vrf}` is the instance."""
+        template = self.commands.command(KEY, DEFAULTS, "routes_vrf", release=release)
+        return template.replace("{vrf}", vrf)
 
     def identifies(self, banner: str) -> bool:
         lowered = banner.lower()
@@ -113,19 +150,17 @@ class FabricEngine:
     def collect(
         self, runner: Runner, device: Device, *, deep: bool, keep_routes: bool = False
     ) -> Collected:
-        steps = (
-            *IDENTITY_STEPS,
-            *PORT_STEPS,
-            *NEIGHBOUR_STEPS,
-            *FABRIC_STEPS,
-            *ROUTING_STEPS,
-            *(FABRIC_WIDE_STEPS if deep else ()),
-        )
-        output = collect_steps(runner, device, steps)
-
         device.platform = KEY
         device.vendor = VENDOR
         device.status = Status.READ
+
+        # Identity on its own, first: the release it answers with is what picks
+        # the commands for everything after it (0035). It is the same command
+        # the probe already ran, so the session answers it from memory.
+        output = collect_steps(runner, device, self._steps("identity"))
+        self._sys_info(device, output)
+        groups = (*AFTER_IDENTITY, *(("fabric_wide",) if deep else ()))
+        output |= collect_steps(runner, device, self._steps(*groups, release=device.release))
 
         self._identity(device, output)
         ports = self._ports(device, output)
@@ -147,7 +182,13 @@ class FabricEngine:
 
     # ------------------------------------------------------------------ identity
 
-    def _identity(self, device: Device, output: dict[str, str]) -> None:
+    def _sys_info(self, device: Device, output: dict[str, str]) -> None:
+        """Who the box is and what it runs, from the one command that goes first.
+
+        Read on its own, before the rest of the commands are even chosen: the
+        release in here is what `commands.toml` matches a release block against
+        (0035).
+        """
         for info in _records(device, output, "sys_info", weft.parse_sys_info):
             device.name = device.name or info.sys_name
             device.description = info.description
@@ -157,6 +198,13 @@ class FabricEngine:
             device.uptime = _uptime(info.uptime)
             device.base_mac = normalize_mac(info.base_mac)
 
+    def _identity(self, device: Device, output: dict[str, str]) -> None:
+        """The rest of what the box is, from the fabric's own tables.
+
+        `_sys_info` has already run - `collect` needs the release before it can
+        pick these commands - so this is the half that comes from `show isis`
+        and friends.
+        """
         for settings in _records(device, output, "isis", weft.parse_isis_settings):
             device.system_id = settings.system_id
             device.name = device.name or (settings.router_name or "")
@@ -243,7 +291,7 @@ class FabricEngine:
         for instance in instances:
             if instance.name in NOT_A_VRF:
                 continue
-            command = f"show ip route vrf {instance.name}"
+            command = self._vrf_routes(instance.name, device.release)
             try:
                 text = runner.run(command)
             except Exception as exc:

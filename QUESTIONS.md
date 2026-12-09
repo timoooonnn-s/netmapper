@@ -47,6 +47,67 @@ runs as a person, under their own credentials, never as a service account (0021)
 
 ---
 
+## 3. The firewall and load balancer patterns are the ones you were unsure of
+
+You gave four naming patterns and said the last two were the shaky ones:
+
+```
+switches      ??-??-s00-??*
+routers       ??-??-j00-??*   ??-??-c00-??*
+firewalls     fw-???-???*      (not 100% sure)
+loadbalancers adc-???-???*     (not 100% sure)
+```
+
+They are in `netmapper.toml.example` exactly as written, and they are a config
+edit away from being right - which is the whole point of 0034, so this is not
+blocking anything. Two things would make them worth trusting:
+
+- **Check them against a real list of firewall and ADC names.** A pattern that
+  is too narrow costs you a grey box on the plan; one that is too broad labels
+  something as a firewall that is not. Both are visible - the class is drawn
+  with a `?` and `netmapper show` names the pattern that matched - so you can
+  check the first plan and fix the file.
+- **Tell me if four classes is not enough.** `[roles]` has switch, router,
+  firewall, loadbalancer. If this estate needs wireless controllers, WAN routers
+  or server-facing leaves as their own class on the plan, that is a line in
+  `names.ROLE_WORDS` plus a colour, not a redesign. I did not invent classes
+  nobody asked for.
+
+`[dial] only` ships set to **switches only**, because that is where you said
+your own knowledge is best. Every other class is on the plan and never logged
+in to until you widen it.
+
+## 4. The commands are now a file, and two of them want somebody who knows
+
+`commands.toml` overrides any command netmapper sends, per platform and per
+software release, and `netmapper commands` prints the whole catalogue as that
+file (0035). Nothing is blocked - the shipped defaults are what they always
+were - but this is the file that exists for knowledge that is not mine:
+
+- **The Junos commands have still never run against a real box.** They are
+  `show version`, `show interfaces terse` and `show lldp neighbors`, read off
+  vendor documentation (0031). If somebody who runs Junos tells you those are
+  wrong or thin, the fix is two lines in `commands.toml` on the day they say so,
+  and no release of this tool.
+- **The ERS firmware spread.** `[boss.release."v6*"]` and friends exist for
+  exactly the case where the switch in the next cabinet does not take the same
+  words. Whether this estate actually needs one, only a run against the older
+  stacks will say.
+- **Firewalls and load balancers have no commands at all yet**, because they
+  have no parser - and a command whose output nobody reads is a round trip for
+  nothing. They are on the plan as classified nodes (question 3) and are never
+  dialled. Adding one for real is a parser in fabric-weft plus a platform module
+  here; the commands half is then a file, which is the point of 0035.
+
+**One gap I found and did not close.** `netmapper find` sends Fabric Engine
+commands - `show ip arp`, `show vlan mac-address-entry`, `show i-sid
+mac-address-entry` - to whatever device the fabric pointed it at, whatever
+platform that device turned out to be. On an ERS or a Junos box those are
+refused, which lands as a note on the answer rather than anything worse, so
+`find` still works and says where it looked. Making it ask each platform its own
+question is a change to `locate`, not to this, and it wants your word on whether
+finding a MAC on a non-fabric switch is something you actually do.
+
 ## In flight
 
 - **BOSS/ERS and Junos are written** (0031), from the captures in your other

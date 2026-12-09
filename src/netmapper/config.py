@@ -9,12 +9,17 @@ because netmapper runs as a person, every time, and there is no unattended run
 to need a stored secret (0021).
 
 *A config file is optional.* Everything here has a default that works, so
-netmapper runs with nothing but a seed and a prompt. The file exists to name
-sites - so a plan is headed "Frankfurt DC1" instead of `gx-11` - and to set the
-pace, and it is `netmapper.toml` in the working directory unless told otherwise.
+netmapper runs with nothing but a seed and a prompt. The file exists for the
+things that are true of an estate rather than of one run: what the sites are
+called, what the host names mean, and which names this tool may log in to. It
+is `netmapper.toml` in the working directory unless told otherwise.
 
-Nothing else is configurable from a file. Scope is a flag on the command, not a
-setting, because the scope of a run is a property of that run (0012).
+The scope of one run stays on the command line (0012), and every scope key in
+the file is a default for the flag of the same name - `--depth` beats `depth`,
+and the flag is still how you narrow one run without editing anything. What the
+file is for is the limit you want to hold whoever runs it and whatever they
+type: `[dial] never` is not a default, it is a line nothing on the command line
+can widen (0034).
 """
 
 from __future__ import annotations
@@ -28,6 +33,15 @@ from pathlib import Path
 from typing import Any
 
 from .collect import Options
+from .names import (
+    ROLE_WORDS,
+    DialRules,
+    Pattern,
+    PatternError,
+    RoleClass,
+    RoleRules,
+    parse_patterns,
+)
 from .site import SitePattern, SiteRules
 
 DEFAULT_FILE = "netmapper.toml"
@@ -40,8 +54,22 @@ PASSWORD_ENV = "NETMAPPER_PASSWORD"
 # Keys a file may set. Anything else is a typo, and a typo in a config file that
 # is silently ignored is a setting somebody thinks is in force.
 FILE_KEYS = frozenset(
-    {"seed", "plans", "workers", "pace", "max_sessions", "expand_hops", "oui_file", "site"}
+    {
+        "seed",
+        "plans",
+        "commands",
+        "workers",
+        "pace",
+        "max_sessions",
+        "depth",
+        "expand_hops",
+        "oui_file",
+        "site",
+        "roles",
+        "dial",
+    }
 )
+DIAL_KEYS = frozenset({"only", "never"})
 FORBIDDEN_KEYS = frozenset({"password", "pass", "secret", "credentials"})
 
 
@@ -86,9 +114,13 @@ class Config:
     workers: int = 4
     pace: float = 0.0
     max_sessions: int = 200
+    depth: int | None = None  # hops from the seed; None is no limit of its own
     expand_hops: int = 2
     oui_file: str | None = None
+    commands: str | None = None  # a commands.toml, if it is not beside this file
     sites: SiteRules = field(default_factory=SiteRules)
+    roles: RoleRules = field(default_factory=RoleRules)  # what host names mean (0034)
+    dial: DialRules = field(default_factory=DialRules)  # which names may be dialled
     source: Path | None = None  # which file this came from, for `netmapper runs`
 
     def options(
@@ -101,8 +133,16 @@ class Config:
         keep_routes: bool = False,
         expand_hops: int | None = None,
         fabric_engine_only: bool = False,
+        dial_only: Sequence[str] = (),
+        never_dial: Sequence[str] = (),
+        through: Sequence[str] = (),
     ) -> Options:
-        """The discovery options for one run: the file's settings plus its scope."""
+        """The discovery options for one run: the file's settings plus its scope.
+
+        A flag that was not given is `None` and leaves the file's value alone.
+        The two name lists are the exception and add up: a `--never-dial` on the
+        command line is one more name nobody logs in to, never one fewer (0034).
+        """
         return Options(
             workers=max(1, self.workers),
             pace=max(0.0, self.pace),
@@ -112,7 +152,8 @@ class Config:
             expand=expand,
             oui_file=self.oui_file,
             keep_routes=keep_routes,
-            max_hops=max_hops,
+            max_hops=self.depth if max_hops is None else max_hops,
+            dial_rules=_with_flags(self.dial, only=dial_only, never=never_dial, through=through),
             areas=tuple(areas),
             sites=tuple(only_sites),
             site_rules=self.sites,
@@ -170,9 +211,13 @@ def _from_raw(raw: dict[str, Any], path: Path) -> Config:
         workers=_whole(raw, "workers", path, 4),
         pace=_number(raw, "pace", path, 0.0),
         max_sessions=_whole(raw, "max_sessions", path, 200),
-        expand_hops=_whole(raw, "expand_hops", path, 2),
+        depth=_hops(raw, "depth", path),
+        expand_hops=_whole(raw, "expand_hops", path, 2, least=0),
         oui_file=_text(raw, "oui_file", path) or None,
+        commands=_text(raw, "commands", path) or None,
         sites=_sites(raw.get("site", []), path),
+        roles=_roles(raw.get("roles", {}), path),
+        dial=_dial(raw.get("dial", {}), path),
         source=path,
     )
 
@@ -180,8 +225,9 @@ def _from_raw(raw: dict[str, Any], path: Path) -> Config:
 def _sites(raw: Any, path: Path) -> SiteRules:
     """`[[site]] name = "Frankfurt DC1", patterns = ["gx-11-*"]`.
 
-    Patterns are matched against the short host name, lower-cased, in the order
-    they are written - so a specific pattern can precede a broad one.
+    Patterns are matched against the host name in the order they are written -
+    so a specific pattern can precede a broad one - in the same dialect as
+    `[roles]` and `[dial]` (see `names`).
     """
     if not isinstance(raw, list):
         raise ConfigError(f"{path}: [[site]] must be a list of tables")
@@ -189,16 +235,84 @@ def _sites(raw: Any, path: Path) -> SiteRules:
     for entry in raw:
         if not isinstance(entry, dict) or not str(entry.get("name", "")).strip():
             raise ConfigError(f"{path}: every [[site]] needs a name")
-        globs = entry.get("patterns", [])
-        if not isinstance(globs, list) or not all(isinstance(glob, str) for glob in globs):
-            raise ConfigError(f"{path}: site {entry['name']}: patterns must be a list of strings")
+        name = str(entry["name"]).strip()
         patterns.append(
             SitePattern(
-                name=str(entry["name"]).strip(),
-                patterns=tuple(glob.strip().lower() for glob in globs if glob.strip()),
+                name=name,
+                patterns=_patterns(entry.get("patterns", []), path, f"site {name}: patterns"),
             )
         )
     return SiteRules(patterns=tuple(patterns))
+
+
+def _roles(raw: Any, path: Path) -> RoleRules:
+    """`[roles] firewall = ["fw-???-???*"]`, in the order the file writes them.
+
+    The keys are the four things a name can say a box is, and a key netmapper
+    does not know is an error rather than a line somebody believes is in force.
+    """
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: [roles] must be a table of word = [patterns]")
+    unknown = sorted(set(raw) - set(ROLE_WORDS))
+    if unknown:
+        raise ConfigError(
+            f"{path}: [roles] has {', '.join(unknown)}, which is not a device class. "
+            f"Known: {', '.join(sorted(ROLE_WORDS))}."
+        )
+    classes = []
+    for word, patterns in raw.items():
+        classes.append(
+            RoleClass(
+                word=word,
+                role=ROLE_WORDS[word],
+                patterns=_patterns(patterns, path, f"[roles] {word}"),
+            )
+        )
+    return RoleRules(classes=tuple(classes))
+
+
+def _dial(raw: Any, path: Path) -> DialRules:
+    """`[dial] only = [...]`, `never = [...]`: which names may be logged in to."""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: [dial] must be a table with only and/or never")
+    unknown = sorted(set(raw) - DIAL_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"{path}: [dial] has {', '.join(unknown)}. Known: {', '.join(sorted(DIAL_KEYS))}."
+        )
+    return DialRules(
+        only=_patterns(raw.get("only", []), path, "[dial] only"),
+        never=_patterns(raw.get("never", []), path, "[dial] never"),
+    )
+
+
+def _patterns(raw: Any, path: Path, where: str) -> tuple[Pattern, ...]:
+    """A list of host name patterns, in the dialect `names` documents."""
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ConfigError(f"{path}: {where} must be a list of strings")
+    try:
+        return parse_patterns(raw)
+    except PatternError as exc:
+        raise ConfigError(f"{path}: {where}: {exc}") from exc
+
+
+def _with_flags(
+    rules: DialRules, *, only: Sequence[str], never: Sequence[str], through: Sequence[str]
+) -> DialRules:
+    """The file's dial rules plus what this command added. Patterns, not strings,
+    so a bad one from the command line fails the same way a bad one in the file
+    does.
+    """
+    if not (only or never or through):
+        return rules
+    try:
+        return DialRules(
+            only=rules.only + parse_patterns(only),
+            never=rules.never + parse_patterns(never),
+            through=rules.through + parse_patterns(through),
+        )
+    except PatternError as exc:
+        raise ConfigError(str(exc)) from exc
 
 
 def _text(raw: dict[str, Any], key: str, path: Path) -> str:
@@ -208,11 +322,20 @@ def _text(raw: dict[str, Any], key: str, path: Path) -> str:
     return value.strip()
 
 
-def _whole(raw: dict[str, Any], key: str, path: Path, default: int) -> int:
+def _whole(raw: dict[str, Any], key: str, path: Path, default: int, *, least: int = 1) -> int:
     value = raw.get(key, default)
-    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-        raise ConfigError(f"{path}: {key} must be a whole number of at least 1")
+    if not isinstance(value, int) or isinstance(value, bool) or value < least:
+        raise ConfigError(f"{path}: {key} must be a whole number of at least {least}")
     return value
+
+
+def _hops(raw: dict[str, Any], key: str, path: Path) -> int | None:
+    """A hop limit, or `None` when the file sets none. 0 is a limit, not "unset":
+    `depth = 0` is "read the seed and nothing else", which is a thing to ask for.
+    """
+    if key not in raw:
+        return None
+    return _whole(raw, key, path, 0, least=0)
 
 
 def _number(raw: dict[str, Any], key: str, path: Path, default: float) -> float:

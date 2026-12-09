@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from enum import StrEnum
 from typing import Any, Self
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class Source(StrEnum):
@@ -38,6 +38,7 @@ class Source(StrEnum):
     ARP = "arp"  # an address seen on a port
     FDB = "fdb"  # a MAC seen on a port
     PING = "ping"  # it answered ICMP and nothing else
+    NAME = "name"  # its host name matches a pattern in netmapper.toml - a convention
 
     @property
     def confidence(self) -> float:
@@ -58,6 +59,9 @@ _CONFIDENCE = {
     Source.ARP: 0.4,
     Source.FDB: 0.4,
     Source.PING: 0.1,
+    # Last on purpose, and below "it answered a ping": a naming convention is
+    # the only source in this list that nothing on the network produced.
+    Source.NAME: 0.05,
 }
 
 
@@ -78,6 +82,8 @@ class Role(StrEnum):
     BCB = "bcb"  # SPB backbone core: fabric member, transit only
     ACCESS = "access"  # a switch outside the fabric
     ROUTER = "router"
+    FIREWALL = "firewall"
+    LOADBALANCER = "loadbalancer"
     UNKNOWN = "unknown"
 
 

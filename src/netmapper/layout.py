@@ -41,7 +41,15 @@ MARGIN = 40
 
 # Top to bottom. The order is the network's hierarchy, so the page reads the way
 # an engineer draws it on a whiteboard: core at the top, edge below it.
-TIER_ORDER: tuple[Role, ...] = (Role.BCB, Role.BEB, Role.ROUTER, Role.ACCESS, Role.UNKNOWN)
+TIER_ORDER: tuple[Role, ...] = (
+    Role.BCB,
+    Role.BEB,
+    Role.ROUTER,
+    Role.FIREWALL,
+    Role.LOADBALANCER,
+    Role.ACCESS,
+    Role.UNKNOWN,
+)
 
 # How many boxes a drawn row holds before the tier wraps onto another row, and
 # the page shape the groups are arranged towards (4:3 is close enough to a

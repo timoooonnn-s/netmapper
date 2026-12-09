@@ -27,6 +27,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import anonymize as anonymizer
+from . import commands as command_file
 from . import rules
 from .collect import Dialler, Discovery, Options
 from .config import Config, ConfigError, Credentials, credentials, load
@@ -36,6 +37,7 @@ from .layers import LAYERS, layer_by_key
 from .layout import arrange
 from .locate import Locator
 from .model import SEVERITY_ORDER, Plan, RunInfo
+from .platforms import PLATFORMS, platforms
 from .render import drawio, html, svg, term
 from .site import Placement, place, regroup
 from .store import RunStore, StoreError
@@ -53,7 +55,13 @@ def main(argv: list[str] | None = None, *, dialler: Dialler | None = None) -> in
     args = parser.parse_args(argv)
     try:
         return int(args.handler(args, dialler))
-    except (CliError, ConfigError, StoreError, SessionLayerMissing) as exc:
+    except (
+        CliError,
+        ConfigError,
+        command_file.CommandError,
+        StoreError,
+        SessionLayerMissing,
+    ) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     except KeyboardInterrupt:  # pragma: no cover - a person pressing ctrl-c
@@ -78,12 +86,16 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
         keep_routes=args.with_routes,
         expand_hops=args.expand_hops,
         fabric_engine_only=args.fabric_engine_only,
+        dial_only=args.dial_only,
+        never_dial=args.never_dial,
+        through=args.through,
     )
     if args.workers:
         options = replace(options, workers=args.workers)
     if args.pace:
         options = replace(options, pace=args.pace)
 
+    catalogue = _commands(args, config)
     live, who = _session(args, dialler)
     store = RunStore(args.out or config.plans)
 
@@ -101,13 +113,21 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
             "much larger than usual - see docs/REFERENCE.md, 'the verbose snapshot'",
             file=sys.stderr,
         )
+    if catalogue.source:
+        print(f"commands from {catalogue.source}", file=sys.stderr)
     print(f"reading {seed} ...", file=sys.stderr)
     print(_bounds(options), file=sys.stderr)
-    plan = Discovery(live, options=options, progress=_progress).run(seed, run)
+    plan = Discovery(live, platforms=platforms(catalogue), options=options, progress=_progress).run(
+        seed, run
+    )
 
     placement = place(plan.devices, config.sites)
     for device_id, site in placement.site_of.items():
         plan.devices[device_id].site = site
+    # After the sites and before the rules: a device nobody could log in to gets
+    # the role its name suggests, which is what makes the ring of switches,
+    # routers and firewalls around the fabric readable instead of grey (0034).
+    config.roles.classify(plan.devices.values())
     rules.annotate(plan)
 
     directory = store.save(plan)
@@ -152,6 +172,8 @@ def _bounds(options: Options) -> str:
         parts.append(f"LLDP expansion stops {options.expand_hops} hop(s) out")
     if options.fabric_engine_only:
         parts.append("Fabric Engine only")
+    if options.dial_rules.restricts:
+        parts.append(options.dial_rules.describe())
     return "bounds: " + ", ".join(parts)
 
 
@@ -182,6 +204,7 @@ def _find(args: argparse.Namespace, dialler: Dialler | None) -> int:
         dialler=live,
         pace=config.pace,
         resolve_names=not args.no_dns,
+        commands=_commands(args, config),
     )
     answer = locator.find(args.reference, start=args.start)
     print(term.find_answer(answer))
@@ -201,6 +224,21 @@ def _drift(args: argparse.Namespace, _dialler: Dialler | None) -> int:
     drift = compare(previous, current)
     print(term.drift_report(drift))
     return 1 if drift.changes else 0
+
+
+def _commands_view(args: argparse.Namespace, _dialler: Dialler | None) -> int:
+    """Print every command this run would send, as a `commands.toml` (0035).
+
+    The whole answer to "what does this thing actually run on my switches", and
+    the quickest way to own one command: dump it, keep the line, delete the
+    rest.
+    """
+    config = _config(args)
+    print(
+        command_file.as_toml(command_file.defaults_of(PLATFORMS), _commands(args, config)),
+        end="",
+    )
+    return 0
 
 
 def _runs(args: argparse.Namespace, _dialler: Dialler | None) -> int:
@@ -346,8 +384,81 @@ def _config(args: argparse.Namespace) -> Config:
     return load(args.config)
 
 
+def _commands(args: argparse.Namespace, config: Config) -> command_file.Catalogue:
+    """The commands this run will send: the defaults, with a file folded in.
+
+    Read once, before a session is opened, so a typo in the file is an error
+    before anybody logs in to anything (0035).
+    """
+    return command_file.load(
+        args.commands or config.commands,
+        known=command_file.defaults_of(PLATFORMS),
+    )
+
+
 def _credentials(args: argparse.Namespace) -> Credentials:
     return credentials(args.user, ask=not args.no_prompt)
+
+
+def _scope_arguments(sub: argparse.ArgumentParser) -> None:
+    """How far `plan` may go, and which boxes it may log in to.
+
+    Its own function because this is the part of the command line that grew:
+    four ways of saying "no further than here" and three of saying "not that
+    box", and a run prints the lot back as its bounds before it opens a
+    session (0028, 0034).
+    """
+    sub.add_argument(
+        "--depth",
+        type=int,
+        metavar="N",
+        help="read no further than N hops out, fabric included. 0 reads the seed and "
+        "nothing else, which still names every fabric member and every neighbour",
+    )
+    sub.add_argument(
+        "--dial-only",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="log in only to host names matching this (repeatable; adds to [dial] only)",
+    )
+    sub.add_argument(
+        "--never-dial",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="never log in to host names matching this (repeatable; adds to [dial] never)",
+    )
+    sub.add_argument(
+        "--through",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="expand in one direction only: a device is read if it, or something between "
+        "it and the seed, matches this (repeatable)",
+    )
+    sub.add_argument(
+        "--expand-hops",
+        type=int,
+        metavar="N",
+        help="how far past the seed the LLDP crawl may wander (default 2; the fabric is never cut)",
+    )
+    sub.add_argument(
+        "--fabric-engine-only",
+        action="store_true",
+        help="dial Fabric Engine switches and nothing else - the family netmapper is sure of",
+    )
+    sub.add_argument(
+        "--area", action="append", default=[], metavar="AREA", help="only read this SPB area"
+    )
+    sub.add_argument(
+        "--site", action="append", default=[], metavar="SITE", help="only read this site"
+    )
+    sub.add_argument(
+        "--no-expand", action="store_true", help="read the fabric only, follow no LLDP"
+    )
+    sub.add_argument("--workers", type=int, metavar="N", help="sessions at a time (default 4)")
+    sub.add_argument("--pace", type=float, metavar="SECONDS", help="wait before each session")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -364,6 +475,12 @@ def _parser() -> argparse.ArgumentParser:
     def common(sub: argparse.ArgumentParser) -> None:
         sub.add_argument("--config", metavar="FILE", help="a netmapper.toml to read")
         sub.add_argument("--out", metavar="DIR", help="where runs are kept")
+        sub.add_argument(
+            "--commands",
+            metavar="FILE",
+            help="a commands.toml to read: what to send to each platform (default "
+            "./commands.toml, else ~/.config/netmapper/commands.toml, else the built-in)",
+        )
 
     def login(sub: argparse.ArgumentParser) -> None:
         sub.add_argument("--user", default="", metavar="NAME", help="who to log in as")
@@ -395,29 +512,7 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="keep every VRF's prefixes in the snapshot - a much larger file (decision 0027)",
     )
-    plan.add_argument("--depth", type=int, metavar="N", help="read no further than N hops out")
-    plan.add_argument(
-        "--expand-hops",
-        type=int,
-        metavar="N",
-        help="how far past the seed the LLDP crawl may wander (default 2; the fabric is never cut)",
-    )
-    plan.add_argument(
-        "--fabric-engine-only",
-        action="store_true",
-        help="dial Fabric Engine switches and nothing else - the family netmapper is sure of",
-    )
-    plan.add_argument(
-        "--area", action="append", default=[], metavar="AREA", help="only read this SPB area"
-    )
-    plan.add_argument(
-        "--site", action="append", default=[], metavar="SITE", help="only read this site"
-    )
-    plan.add_argument(
-        "--no-expand", action="store_true", help="read the fabric only, follow no LLDP"
-    )
-    plan.add_argument("--workers", type=int, metavar="N", help="sessions at a time (default 4)")
-    plan.add_argument("--pace", type=float, metavar="SECONDS", help="wait before each session")
+    _scope_arguments(plan)
     plan.set_defaults(handler=_plan)
 
     find = commands.add_parser("find", help="which switch and port an end device is on")
@@ -438,6 +533,12 @@ def _parser() -> argparse.ArgumentParser:
     runs = commands.add_parser("runs", help="list the stored runs")
     common(runs)
     runs.set_defaults(handler=_runs)
+
+    catalogue = commands.add_parser(
+        "commands", help="print every command netmapper would send, as a commands.toml"
+    )
+    common(catalogue)
+    catalogue.set_defaults(handler=_commands_view)
 
     show = commands.add_parser("show", help="a stored run, or one device in it")
     common(show)

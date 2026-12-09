@@ -374,7 +374,7 @@ def test_a_site_comes_from_the_name_when_nothing_says_otherwise() -> None:
 
 
 def test_a_configured_pattern_wins_over_the_name() -> None:
-    rules = SiteRules(patterns=(SitePattern(name="Lab", patterns=("fe-0*",)),))
+    rules = SiteRules(patterns=(SitePattern.of("Lab", "fe-0*"),))
     assert rules.resolve(_device("a", "fe-01")) == "Lab"
 
 

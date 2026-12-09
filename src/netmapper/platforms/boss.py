@@ -45,6 +45,7 @@ from typing import Any, TypeVar
 
 import fabric_weft as weft
 
+from ..commands import Catalogue, Defaults
 from ..model import Bundle, Device, Port, Role, Source, Status, normalize_mac
 from .base import Claim, Collected, Runner, collect_steps
 
@@ -60,13 +61,24 @@ the three, so this is the one field here that is knowledge rather than output.""
 # Switch' is what a Juniper EX calls itself in its own LLDP description.
 BANNER_WORDS = ("ethernet routing switch",)
 
-IDENTITY_STEPS: tuple[tuple[str, str], ...] = (("sys_info", "show sys-info"),)
-PORT_STEPS: tuple[tuple[str, str], ...] = (
-    ("interfaces", "show interfaces"),
-    ("mlt", "show mlt"),
+# The five commands, as netmapper ships them. The labels are the contract - each
+# feeds a particular fabric-weft parser - and the text is a default that
+# `commands.toml` may override per release (0035), which matters more here than
+# anywhere else: this family spans a decade of firmware and the ERS in the next
+# cabinet may not take the same words.
+DEFAULTS = Defaults(
+    probe="show sys-info",
+    groups={
+        "identity": (("sys_info", "show sys-info"),),
+        "ports": (
+            ("interfaces", "show interfaces"),
+            ("mlt", "show mlt"),
+        ),
+        "neighbours": (("lldp", "show lldp neighbor"),),
+        "pair": (("ist", "show ist"),),
+    },
 )
-NEIGHBOUR_STEPS: tuple[tuple[str, str], ...] = (("lldp", "show lldp neighbor"),)
-PAIR_STEPS: tuple[tuple[str, str], ...] = (("ist", "show ist"),)
+AFTER_IDENTITY = ("ports", "neighbours", "pair")
 
 DIGITS = re.compile(r"(\d+)")
 
@@ -84,9 +96,16 @@ class Boss:
 
     key = KEY
     netmiko_device_type = "extreme_ers"
-    # The same command Fabric Engine probes with: an ERS answers it too, and
-    # names itself an "Ethernet Routing Switch" in the reply.
-    probe = "show sys-info"
+    defaults = DEFAULTS
+
+    def __init__(self, commands: Catalogue | None = None) -> None:
+        self.commands = commands or Catalogue()
+        # The same command Fabric Engine probes with: an ERS answers it too, and
+        # names itself an "Ethernet Routing Switch" in the reply.
+        self.probe = self.commands.probe(KEY, DEFAULTS)
+
+    def _steps(self, *groups: str, release: str = "") -> tuple[tuple[str, str], ...]:
+        return self.commands.steps(KEY, DEFAULTS, *groups, release=release)
 
     def identifies(self, banner: str) -> bool:
         lowered = banner.lower()
@@ -101,16 +120,19 @@ class Boss:
         `keep_routes` asks for every prefix, and no route is read. Both are
         accepted and ignored, so the caller needs no special case (`base`).
         """
-        output = collect_steps(
-            runner, device, (*IDENTITY_STEPS, *PORT_STEPS, *NEIGHBOUR_STEPS, *PAIR_STEPS)
-        )
-
         device.platform = KEY
         device.vendor = VENDOR
         device.status = Status.READ
         device.role = Role.ACCESS  # outside the fabric; nothing here says otherwise
 
+        # Identity on its own, first: the release it answers with is what picks
+        # the commands for everything after it (0035).
+        output = collect_steps(runner, device, self._steps("identity"))
         self._identity(device, output)
+        output |= collect_steps(
+            runner, device, self._steps(*AFTER_IDENTITY, release=device.release)
+        )
+
         device.ports = self._ports(device, output)
         device.bundles = self._bundles(device, output)
 

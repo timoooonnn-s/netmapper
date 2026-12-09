@@ -48,3 +48,57 @@ patterns = ["gx-11-*", "gx-12-*"]
 [[site]]
 name = "Lab"
 patterns = ["fe-0*"]
+
+# How far out a run may go, in hops from the seed, fabric included. The same
+# thing as `--depth`, and the flag wins. There is no default: without this and
+# without the flag, the fabric is read whole and the LLDP crawl stops at
+# `expand_hops`.
+#
+# depth = 2
+
+# ---------------------------------------------------------------------------
+# What the host names on this estate mean.
+#
+# Patterns are the dialect network standards are written in, not shell globs:
+#
+#   ?   any one character        x   any letter
+#   0   any digit                *   anything, usually the domain
+#   \x  a literal x
+#
+# They are matched against the whole name, against the short name, and - for a
+# pattern with no `-`, `.` or `_` in it - against each segment of the name. So
+# `??-??-s00-??*` matches gx-11-s72-p1 and gx-11-s72-p1.fra.example.net, `s00`
+# matches anything with an s-and-two-digits segment, and `*.fra.example.net`
+# matches a domain. One sharp edge: `x` and `0` are never literal, so `gx-11-*`
+# also matches ga-11-anything - write `g\x-11-*` if you meant the letter.
+#
+# This section is what makes the ring of devices around the fabric readable: a
+# box netmapper never logs in to is drawn as what its name says it probably is,
+# marked with a `?`, because a naming convention is a convention and not
+# evidence. The four classes are all there are. Order matters: the first
+# pattern that matches wins.
+[roles]
+switch = ["??-??-s00-??*"]
+router = ["??-??-j00-??*", "??-??-c00-??*"]
+firewall = ["fw-???-???*"]
+loadbalancer = ["adc-???-???*"]
+
+# ---------------------------------------------------------------------------
+# Which host names this tool may log in to. Nothing here changes what is drawn:
+# a device it may not dial is still on the plan, from what its neighbours said,
+# with the line of this file that kept netmapper out named in the findings.
+#
+# These two bind the fabric as well. Every other limit treats a fabric member
+# as ours by definition - one login names all of them, so reading them is
+# bounded - but a name on `never` is somebody stating the box is not ours to
+# touch, and that holds wherever it sits.
+[dial]
+# Log in to nothing but switches, to start with. Widen it a line at a time.
+only = ["??-??-s00-??*"]
+# Never, whatever else says otherwise. `never` beats `only`.
+never = ["fw-???-???*", "adc-???-???*"]
+
+# Direction is deliberately not here: `--through PATTERN` is a flag, because
+# "expand toward the other data centre and nowhere else" is true of one run and
+# never of an estate. A stale direction in this file would quietly truncate
+# every run after the day somebody wrote it.

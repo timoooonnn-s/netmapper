@@ -79,18 +79,24 @@ FOLDER = "netmapper"  # the folder a fresh unpack creates
 # are how this tool is worked on, and 86 small text files is 200 KB.
 PARTS = (Part("netmapper", ROOT, "", r"^", "src/netmapper/__init__.py"),)
 # The site's own files: never packed, never overwritten, never removed by an update.
-# `netmapper.toml` is somebody's site names and pace, `plans/` and `runs/` are the output
-# of their runs, and a bundle that stepped on either would be a tool that eats evidence.
+# `netmapper.toml` is somebody's site names, naming patterns and dial limits, `commands.toml`
+# is the commands they have corrected for their own gear (0035), and `plans/` and `runs/` are
+# the output of their runs. A bundle that stepped on any of them would be a tool that eats
+# the work it exists to support.
 SITE_FILES = (
     r"(^|/)(dist|build|plans|runs|\.git|\.venv|venv|\.claude|__pycache__|\.pytest_cache"
-    r"|\.ruff_cache|\.mypy_cache|\.DS_Store)(/|$)|(^|/)netmapper\.toml$|\.(pyc|log)$"
+    r"|\.ruff_cache|\.mypy_cache|\.DS_Store)(/|$)"
+    r"|(^|/)(netmapper|commands)\.toml$|\.(pyc|log)$"
 )
 REQUIRES = (3, 11)  # netmapper's own Python floor (pyproject, and the launcher checks it)
 # Nothing to install: `./netmapper` puts `src/` on the path and finds fabric-weft either
 # installed or unpacked beside this folder. A jump host where `pip install` is a ticket is
 # the reason this bundle exists at all, so the unpacked tree has to run as it lands.
 INSTALL: tuple[str, ...] = ()
-EXAMPLES = (("netmapper.toml", "netmapper.toml.example"),)
+EXAMPLES = (
+    ("netmapper.toml", "netmapper.toml.example", "site names, naming patterns, dial limits"),
+    ("commands.toml", "commands.toml.example", "what to send to which platform"),
+)
 # What netmapper cannot do without, and is deliberately not in here (0033). The unpacker
 # looks for it and says which of the two cases the host is in.
 NEEDS = ("fabric_weft", "fabric-engine-parser")
@@ -449,11 +455,11 @@ def next_steps(target, changed):
         print("         %s-bundle-<version>.py next to %s, so that" % (repository, target))
         print("         %s/src/%s exists - or install it with pip."
               % (os.path.join(os.path.dirname(os.path.abspath(target)), repository), package))
-    for site, example in EXAMPLES:
+    for site, example, hint in EXAMPLES:
         if not os.path.exists(os.path.join(target, site)) \
                 and os.path.exists(os.path.join(target, example)):
-            print("Config:  cd %s && cp %s %s   (optional: site names, pace)"
-                  % (target, example, site))
+            print("Config:  cd %s && cp %s %s   (optional: %s)"
+                  % (target, example, site, hint))
     if os.path.isdir(os.path.join(target, ".git")):
         print("Git:     cd %s && git status   (then commit + push as usual)" % target)
     for line in NOTES:

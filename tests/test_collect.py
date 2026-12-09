@@ -15,6 +15,7 @@ import pytest
 from conftest import Estate
 
 from netmapper.collect import Discovery, Options, _is_network_gear
+from netmapper.commands import Defaults
 from netmapper.model import Device, Link, Plan, Source, Status
 from netmapper.platforms.base import Collected
 
@@ -358,6 +359,7 @@ class _ClaimsEverything:
     key = "something-else"
     netmiko_device_type = "generic"
     probe = "show sys-info"
+    defaults = Defaults(probe="show sys-info", groups={})
 
     def identifies(self, banner: str) -> bool:
         return True

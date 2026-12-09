@@ -84,12 +84,14 @@ and fails on the day somebody needs the plan.
 ```
 netmapper/
 ├── src/netmapper/
-│   ├── cli.py                  # plan / find / drift / runs / show
+│   ├── cli.py                  # plan / find / drift / runs / show / commands
 │   ├── config.py               # netmapper.toml, and credentials that never touch it
+│   ├── commands.py             # commands.toml: what gets sent, per platform and release
+│   ├── names.py                # host name patterns: roles, and who may be dialled
 │   ├── dial.py                 # the adapter onto fabric_weft.session; ICMP here
 │   ├── model.py                # devices, links, evidence, findings, the snapshot
 │   ├── collect.py              # discovery: the crawl, its bounds, claims into links
-│   ├── platforms/              # base.py (the contract), fabric_engine.py
+│   ├── platforms/              # base.py (the contract), fabric_engine.py, boss.py, junos.py
 │   ├── graph.py                # components, articulation points, bridges
 │   ├── site.py                 # grouping by name prefix and SPB area
 │   ├── layout.py               # tiered placement, deterministic
@@ -113,8 +115,9 @@ fire on; a rule that cries wolf is worse than no rule.
 
 **A platform** implements the `Platform` protocol in `platforms/base.py`:
 `key`, `netmiko_device_type`, `probe` - the one command that makes that family
-introduce itself - plus `identifies(banner)` and `collect(runner, device, *,
-deep, keep_routes)`. `identifies` is handed any probe's output and any
+introduce itself - `defaults`, the `commands.Defaults` declaring every command
+it sends, plus `identifies(banner)` and `collect(runner, device, *, deep,
+keep_routes)`. `identifies` is handed any probe's output and any
 neighbour's LLDP system description, not only its own probe's reply, so it must
 match on words that belong to that family alone (0032). It
 fills in a `Device` and returns `Claim`s about what it can see; it resolves
@@ -127,11 +130,29 @@ text)` dispatches on command text alone, and `show sys-info`, `show mlt`,
 completely different output - so the non-Fabric-Engine parsers are exported by
 name and called directly, which is what netmapper has always done anyway.
 
+**Its commands go in `defaults`, grouped** (0035). A group is a point in time
+rather than a category: `identity` runs first and on its own, because the
+release it answers with is what picks the commands for everything after it, and
+a group nobody asks for - the per-VRF route table, `find`'s volatile tables - is
+one the platform runs itself. Take the commands from `self._steps(*groups,
+release=device.release)`, never from a constant, or `commands.toml` cannot
+correct them. Every label you declare is a label somebody can override and
+netmapper will validate, so one label is one parser; two labels sharing a parser
+is fine, one label meaning two shapes of output is not. Accept a `Catalogue` in
+`__init__` and add the class to `platforms.platforms()`.
+
 Register it in `platforms.PLATFORMS` **in confidence order**: that is the order
 `identify` tries, and it is also the order of how much the captures justify.
 Write down in a decision record what evidence stands behind it, in the terms
 0031 uses - a real capture, a work capture, or vendor documentation - because a
 reader of a plan needs to know which.
+
+**A vendor** is those two halves and nothing else: a parser in fabric-weft and a
+platform module here, which is code and needs captures - and its commands, which
+are a file. `commands.VERBS` already allows `display` as well as `show`, so a
+Comware or VRP family needs no change to the read-only guard. What is
+deliberately *not* configurable is the banner words that recognise a family, the
+netmiko profile, and the order commands run in.
 
 **A renderer** takes the plan and the geometry from `layout.arrange` and adds no
 positions of its own. All of them must agree on the geometry, because the

@@ -5,7 +5,8 @@ every finding it can make. [README](../README.md) is the short version;
 [DESIGN](../DESIGN.md) is why it is shaped this way.
 
 Common to every command: `--config FILE` (a `netmapper.toml` to read),
-`--out DIR` (where runs are kept), `--user NAME` (who to log in as),
+`--commands FILE` (a [`commands.toml`](#commandstoml): what to send to each
+platform), `--out DIR` (where runs are kept), `--user NAME` (who to log in as),
 `--version`.
 
 ---
@@ -24,9 +25,12 @@ A device it never managed to read is still on the plan, with the reason.
 
 | flag | what it does |
 |---|---|
-| `--depth N` | nothing more than N hops from the seed is dialled, fabric included |
+| `--depth N` | nothing more than N hops from the seed is dialled, fabric included. `--depth 0` is the tightest run there is: one login, and every fabric member and LLDP neighbour still named on the plan from it |
 | `--expand-hops N` | how far past the seed the LLDP crawl may wander. Default **2**. The fabric is exempt: one login names every member, so reading all of them is bounded whatever the diameter |
 | `--no-expand` | the fabric only, follow no LLDP at all |
+| `--dial-only PATTERN` | log in to nothing but host names matching this (repeatable; adds to `[dial] only`) |
+| `--never-dial PATTERN` | never log in to a host name matching this (repeatable; adds to `[dial] never`). Beats `--dial-only` |
+| `--through PATTERN` | one direction only: a device is read if it, or anything between it and the seed, matches (repeatable) |
 | `--area AREA` | only read this SPB area (repeatable) |
 | `--site SITE` | only read this site, as `netmapper.toml` resolves site names (repeatable) |
 | `--fabric-engine-only` | dial Fabric Engine switches and nothing else. A device whose LLDP description names another platform is never dialled; one that turns out to be another platform is left after the banner, before any other command runs |
@@ -35,6 +39,19 @@ A device it never managed to read is still on the plan, with the reason.
 
 A scope limit is **a flag, not a cap**: what it left out is on the plan as an
 `out-of-scope` finding naming the devices and the reason.
+
+**The name gates are the only limit that binds the fabric.** A fabric member is
+exempt from the hop limits by design (0006) - one login names all of them, so
+reading the fabric is bounded whatever its diameter. `--never-dial`,
+`--dial-only` and `--through` are not that kind of limit: they are somebody
+saying which boxes are theirs to log in to, and that holds wherever a box sits
+(0034). Patterns are the dialect in [host name patterns](#host-name-patterns).
+
+**`--through` asks about the path, not the device.** `--through 'gx-12-*'` reads
+every device whose way back to the seed passes something called `gx-12-*`, and
+leaves the rest of the estate on the plan unread. The seed itself is never a
+gate: everything is reached through the seed, so a `--through` that matches it
+would restrict nothing.
 
 **A run cannot loop.** Every device is interned once, by system id, address,
 name and MAC; only a device that has not been read is ever dialled. A cycle in
@@ -46,7 +63,7 @@ mode - then one line per wave while it runs, then what it read:
 
 ```
 reading gx-11-s72-p1 ...
-bounds: at most 200 sessions, 4 at a time, LLDP expansion stops 2 hop(s) out
+bounds: at most 200 sessions, 4 at a time, LLDP expansion stops 2 hop(s) out, dials only ??-??-s00-??*; never fw-???-???*
   wave 1: 1 to read, 1 session(s) used
   wave 2: 14 to read, 15 session(s) used
   read 168 of 171 devices in 171 session(s)
@@ -168,6 +185,22 @@ birth), status changes, software and serial changes, a port that moved, I-SID
 and service changes, and per VRF the prefixes gained and lost - by name when
 both runs kept their routes, by count otherwise.
 
+## `netmapper commands`
+
+Prints every command netmapper would send - each platform's probe, every
+labelled step, and any release block - as valid TOML, with each line marked if
+it came from your file.
+
+```bash
+netmapper commands                 # what this run would send
+netmapper commands > commands.toml # a file you can edit, then keep
+```
+
+It opens no session and reads no run. It is also how a bad `commands.toml` gets
+caught: a typo is an error here, before anybody logs in to anything.
+
+---
+
 ## `netmapper runs`
 
 The stored runs, oldest first, out of the run store (`plans/` by default).
@@ -198,15 +231,143 @@ Optional; everything has a working default. Read from `--config`, else
 | `workers` | 4 | sessions at a time |
 | `pace` | 0.0 | seconds each session waits before opening |
 | `max_sessions` | 200 | a guard against a runaway crawl. It counts sessions, not nodes |
+| `depth` | - | how far out a run may go, in hops, fabric included. `--depth` wins. `0` reads the seed only |
 | `expand_hops` | 2 | how far past the seed the LLDP crawl may wander. 0 is the same as `--no-expand` |
 | `oui_file` | - | a local IEEE OUI file, if you have one. Nothing is ever fetched |
+| `commands` | - | a [`commands.toml`](#commandstoml) somewhere other than beside this file |
 | `[[site]]` | - | `name` and `patterns`: what to call a site and which host names are in it |
+| `[roles]` | - | `switch`, `router`, `firewall`, `loadbalancer`: which host names are which, for the devices nobody logs in to |
+| `[dial]` | - | `only` and `never`: which host names this tool may log in to at all |
+
+### Host name patterns
+
+`[[site]]`, `[roles]`, `[dial]` and the three pattern flags all read the same
+dialect - the one a naming standard is written in, **not** shell globs or a
+regex:
+
+| | |
+|---|---|
+| `?` | any one character |
+| `x` | any letter |
+| `0` | any digit |
+| `*` | anything, usually the domain |
+| `\x` | a literal `x` |
+
+A pattern is matched against the whole name, against the short name, and - if it
+contains no `-`, `.` or `_` - against each segment of the name:
+
+```
+??-??-s00-??*      gx-11-s72-p1   gx-11-s72-p1.fra.example.net
+s00                any name with an s-and-two-digits segment
+*-s72-*            any name with that segment, anywhere
+*.fra.example.net  one domain
+```
+
+Anything that is not in the table is a literal, so a regex pasted in from
+elsewhere matches nothing rather than half the estate. **`x` and `0` are never
+literal**, which is the one sharp edge: `gx-11-*` also matches `ga-11-anything`,
+and `g\x-11-*` is how you say you meant the letter. This is why `[[site]]`
+patterns match slightly more than they did before 0034 - a site label on a
+group, at worst.
+
+#### `[roles]`: what a name says a box is
+
+```toml
+[roles]
+switch = ["??-??-s00-??*"]
+router = ["??-??-j00-??*", "??-??-c00-??*"]
+firewall = ["fw-???-???*"]
+loadbalancer = ["adc-???-???*"]
+```
+
+First match wins. A guess only ever fills a role that is still unknown - what a
+device said about itself always wins - and it is drawn with a **`?`** after it
+(`firewall?`) and recorded as `Source.NAME`, the weakest source there is. That
+is what makes the ring of devices around the fabric readable instead of a row of
+grey boxes, without the plan claiming a convention is a fact (0034).
+
+#### `[dial]`: who may be logged in to
+
+```toml
+[dial]
+only = ["??-??-s00-??*"]              # log in to nothing else
+never = ["fw-???-???*", "adc-???-???*"]  # whatever else says otherwise
+```
+
+`never` beats `only`. Both bind the fabric as well as the crawl. Neither changes
+what is **drawn**: a device netmapper may not dial is on the plan from what its
+neighbours said, with the pattern that kept it out named in the findings. The
+flags `--dial-only` and `--never-dial` add to these lists; nothing removes from
+them. Direction is not here on purpose - `--through` is a flag, because it is
+true of one run and never of an estate.
 
 Anything password-shaped in this file is a hard error, not a warning. There is
 no key for credentials and never will be.
 
 **Environment:** `NETMAPPER_USER`, `NETMAPPER_PASSWORD`. The password is read
 once into memory, never written anywhere, and does not appear in any `repr`.
+
+---
+
+## `commands.toml`
+
+Optional; every command has a working default. Read from `--commands`, else
+`./commands.toml`, else `~/.config/netmapper/commands.toml`, else not at all.
+Copy [commands.toml.example](../commands.toml.example), or start from
+`netmapper commands > commands.toml`.
+
+This is the one file where **what netmapper sends** is yours to change, and it
+exists because the things that make a command wrong are things this repository
+does not know: which release prints which table, what the Junos commands really
+are (ours are read off documentation, 0031), and what the next vendor answers
+to. Decision 0035 has the reasoning.
+
+```toml
+[fabric_engine.steps]
+lldp = "show lldp neighbor summary"      # one label, one command
+
+[fabric_engine.release."8.*"]
+lacp = "show lacp interface all"         # only on 8.x boxes
+
+[junos]
+probe = "show version brief"             # the command that identifies a family
+```
+
+| | |
+|---|---|
+| `[<platform>]` | `fabric_engine`, `boss`, `junos`. `probe = "..."` sets the command that makes the family name itself |
+| `[<platform>.steps]` | `label = command`, for every device of that platform |
+| `[<platform>.release."<pattern>"]` | the same, for the releases the pattern matches. First matching block wins; it sits on top of `[<platform>.steps]` |
+
+**The label is not yours to invent.** Each one feeds a particular fabric-weft
+parser, so `lldp` means "the output `show lldp neighbor` produces". A label
+netmapper does not parse is an error, not a new command: output nobody reads is
+a round trip for nothing. `netmapper commands` lists every label there is.
+
+**Every command must be a read.** It has to start with `show` or `display`, and
+may not contain `;`, `&`, a backtick, `$(` or a newline. This is checked on the
+shipped commands too. netmapper has no code that could send a configuration
+command and the session layer refuses one as well (0002) - this is the third
+lock, on the one door this file opens. What it cannot judge for you is secrecy:
+`show running-config` is read-only and prints SNMP communities and RADIUS keys
+in the clear, which is why no parser here asks for it.
+
+**Release patterns** are the [host name dialect](#host-name-patterns), matched
+against the release the box reported in its own identity command. That is why
+identity is always read first and the rest of the commands are chosen after it -
+at no extra cost, since identity was always the first command and the probe has
+already run it.
+
+**What is not configurable:** the banner words that recognise a family, the
+netmiko profile a session opens with, and the order commands run in. Identity
+goes first so the release is known; the fabric-wide tables go last. A file that
+could reorder them could break the thing release blocks are for.
+
+**A command you override is pinned.** A later version of netmapper will not
+improve it. That is the deal; delete a line to get fixes for it again.
+
+**`find`'s commands are in here too** - the ARP table and the two MAC tables it
+reads live (0022) are commands like any other, under `fabric_engine`.
 
 ---
 
@@ -224,6 +385,14 @@ you are reading.
 
 End devices are on no layer. There are thousands of them, and they are what
 `find` answers.
+
+**A device nobody logged in to** is drawn in a dashed box, and its one line says
+what is known about it: the class its host name suggests if `[roles]` names one
+(`firewall?`, `access switch?` - the `?` is in the legend and means the name
+said so, not the box), else the vendor from its chassis MAC, else nothing but
+the reason it is unread. The role it is given also decides which row of its
+group it sits in, so the ring around the fabric reads as routers, firewalls and
+access switches rather than as one grey row at the bottom (0034).
 
 ---
 
@@ -271,7 +440,7 @@ devices it is about, the evidence, and what to do.
 
 | rule | severity | when |
 |---|---|---|
-| `out-of-scope` | info | devices a limit kept netmapper out of, and which limit |
+| `out-of-scope` | info | devices a limit kept netmapper out of, and which limit - a hop count, an area, a site, or the `[dial]` pattern that named them |
 
 ---
 

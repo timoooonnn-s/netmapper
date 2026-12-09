@@ -49,6 +49,7 @@ from typing import Any, TypeVar
 
 import fabric_weft as weft
 
+from ..commands import Catalogue, Defaults
 from ..model import Device, Port, Role, Source, Status, normalize_mac
 from .base import Claim, Collected, Runner, collect_steps
 
@@ -61,9 +62,19 @@ VENDOR = "Juniper Networks"
 # `show sys-info`, which Junos does not have (see decision 0031).
 BANNER_WORDS = ("junos", "juniper")
 
-IDENTITY_STEPS: tuple[tuple[str, str], ...] = (("version", "show version"),)
-PORT_STEPS: tuple[tuple[str, str], ...] = (("interfaces", "show interfaces terse"),)
-NEIGHBOUR_STEPS: tuple[tuple[str, str], ...] = (("lldp", "show lldp neighbors"),)
+# What this platform sends, as netmapper ships it - and the one platform where
+# the defaults are read off vendor documentation rather than a capture (0031),
+# so being able to correct a command in `commands.toml` without a release of
+# this tool is the point rather than a convenience (0035).
+DEFAULTS = Defaults(
+    probe="show version",
+    groups={
+        "identity": (("version", "show version"),),
+        "ports": (("interfaces", "show interfaces terse"),),
+        "neighbours": (("lldp", "show lldp neighbors"),),
+    },
+)
+AFTER_IDENTITY = ("ports", "neighbours")
 
 # A front port as Junos names one: '<media>-<fpc>/<pic>/<port>', with an optional
 # channel ('t1-0/1/0:0'). Everything else in `show interfaces terse` is either a
@@ -106,9 +117,16 @@ class Junos:
 
     key = KEY
     netmiko_device_type = "juniper_junos"
-    # `show sys-info` is not a Junos command at all, so this family needs a
-    # probe of its own (0032).
-    probe = "show version"
+    defaults = DEFAULTS
+
+    def __init__(self, commands: Catalogue | None = None) -> None:
+        self.commands = commands or Catalogue()
+        # `show sys-info` is not a Junos command at all, so this family needs a
+        # probe of its own (0032).
+        self.probe = self.commands.probe(KEY, DEFAULTS)
+
+    def _steps(self, *groups: str, release: str = "") -> tuple[tuple[str, str], ...]:
+        return self.commands.steps(KEY, DEFAULTS, *groups, release=release)
 
     def identifies(self, banner: str) -> bool:
         lowered = banner.lower()
@@ -122,14 +140,19 @@ class Junos:
         `deep` asks for the fabric-wide tables and this is not a fabric member;
         `keep_routes` asks for every prefix and no route is read.
         """
-        output = collect_steps(runner, device, (*IDENTITY_STEPS, *PORT_STEPS, *NEIGHBOUR_STEPS))
+        # Identity on its own, first: the release it answers with is what picks
+        # the commands for everything after it (0035).
+        output = collect_steps(runner, device, self._steps("identity"))
+        self._identity(device, output)
+        output |= collect_steps(
+            runner, device, self._steps(*AFTER_IDENTITY, release=device.release)
+        )
 
         device.platform = KEY
         device.vendor = VENDOR
         device.status = Status.READ
 
         interfaces = _records(device, output, "interfaces", weft.parse_junos_interfaces_terse)
-        self._identity(device, output)
         device.ports = _ports(interfaces)
         _addresses(device, interfaces)
 

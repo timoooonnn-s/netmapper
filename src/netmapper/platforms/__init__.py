@@ -14,13 +14,27 @@ estate is made of is also the one decided first.
 
 from __future__ import annotations
 
+from ..commands import Catalogue
 from ..model import Device
 from .base import Claim, Collected, FabricMember, Platform, Runner, collect_steps
 from .boss import Boss
 from .fabric_engine import FabricEngine
 from .junos import Junos
 
-PLATFORMS: tuple[Platform, ...] = (FabricEngine(), Boss(), Junos())
+
+def platforms(commands: Catalogue | None = None) -> tuple[Platform, ...]:
+    """The platforms, in the order they are tried, sending what `commands` says.
+
+    One set per run: the catalogue is a constructor argument rather than a
+    global, so what a run sends is settled before it starts and is printable
+    (`netmapper commands`) instead of being assembled three modules deep (0035).
+    """
+    return (FabricEngine(commands), Boss(commands), Junos(commands))
+
+
+# The shipped commands, for every caller that has no file to honour - the tests,
+# `identify`, and anything reading a stored plan.
+PLATFORMS: tuple[Platform, ...] = platforms()
 
 
 def by_key(key: str) -> Platform | None:
@@ -42,6 +56,7 @@ def identify(banner: str) -> Platform | None:
 __all__ = [
     "PLATFORMS",
     "Boss",
+    "Catalogue",
     "Claim",
     "Collected",
     "Device",
@@ -53,4 +68,5 @@ __all__ = [
     "by_key",
     "collect_steps",
     "identify",
+    "platforms",
 ]

@@ -46,6 +46,7 @@ from .model import (
     normalize_mac,
     short_name,
 )
+from .names import DialRules
 from .platforms import PLATFORMS
 from .platforms.base import Claim, Collected, FabricMember, Platform, Runner
 from .platforms.fabric_engine import KEY as FABRIC_ENGINE
@@ -127,6 +128,10 @@ class Options:
     areas: tuple[str, ...] = ()  # SPB areas to read
     sites: tuple[str, ...] = ()  # site labels to read, as `site` resolves them
     site_rules: SiteRules = field(default_factory=SiteRules)
+    # Host names this run may and may not log in to (0034). The only scope gate
+    # that also binds the fabric: a hop limit is a guess about how far is too
+    # far, and this is somebody stating which boxes are not ours to touch.
+    dial_rules: DialRules = field(default_factory=DialRules)
 
 
 @dataclass
@@ -257,6 +262,11 @@ class Discovery:
         self.sessions = 0
         self._dialable: set[int] = set()  # id() of devices LLDP called network gear
         self._hops: dict[int, int] = {}  # id() of device -> hops from the seed
+        # id() of device -> the device that led us to it. Only for `--through`,
+        # which is a question about the path to a device rather than about the
+        # device (0034). The seed has no parent, and nothing else gets a second
+        # one: the first device to name something is the way we got there.
+        self._found_by: dict[int, Device] = {}
         # Sessions are counted from worker threads when a wrong profile costs a
         # second login, so the counter needs a lock around it (0032).
         self._lock = threading.Lock()
@@ -507,7 +517,7 @@ class Discovery:
                     area=member.area,
                 )
             )
-        self._hops.setdefault(id(known), self._hops.get(id(reported_by), 0) + 1)
+        self._place(known, reported_by)
         if known.status is Status.SEEN:
             known.name = known.name or member.host_name
             known.nickname = known.nickname or member.nickname
@@ -542,7 +552,7 @@ class Discovery:
                     vendor=oui.lookup(claim.remote_mac, self.options.oui_file).vendor,
                 )
             )
-        self._hops.setdefault(id(known), self._hops.get(id(reported_by), 0) + 1)
+        self._place(known, reported_by)
         if _is_network_gear(claim.remote_capabilities):
             self._dialable.add(id(known))
         if known.status is Status.SEEN:
@@ -594,31 +604,23 @@ class Discovery:
     def _in_scope(self, device: Device) -> bool:
         """The scope gates, cheapest and most certain first.
 
-        A fabric member is treated differently on purpose: the roster names
-        every one of them from one login, so reading the fabric is bounded
-        whatever its diameter, and a hop limit meant to stop a crawl should not
-        quietly cut the thing the tool is for (0006, 0028).
+        A fabric member is exempt from the hop limits on purpose: the roster
+        names every one of them from one login, so reading the fabric is
+        bounded whatever its diameter, and a hop limit meant to stop a crawl
+        should not quietly cut the thing the tool is for (0006, 0028). It is
+        **not** exempt from the name gates - those are somebody writing down
+        which boxes are not ours to touch, and the fabric is no exception to
+        that (0034).
         """
         options = self.options
-        in_fabric = device.system_id in self.roster
         hops = self._hops.get(id(device))
 
-        if options.max_hops is not None and (hops is None or hops > options.max_hops):
-            return self._note_scope(f"it is more than {options.max_hops} hop(s) out", device)
-        if not in_fabric:
-            reach = options.expand_hops
-            if options.max_hops is not None:
-                reach = min(reach, options.max_hops)
-            if hops is None or hops > reach:
-                return self._note_scope(
-                    f"it is {reach} hop(s) past the seed, outside the fabric", device
-                )
-            if options.fabric_engine_only and not self._looks_fabric_engine(device):
-                return self._note_scope(
-                    "LLDP does not call it a Fabric Engine switch, and this run "
-                    "reads Fabric Engine only",
-                    device,
-                )
+        for refusal in (
+            self._name_gate(device, hops),
+            self._hop_gate(device, hops),
+        ):
+            if refusal:
+                return self._note_scope(refusal, device)
         if options.areas and device.area and device.area not in options.areas:
             return self._note_scope(f"it is in area {device.area}", device)
         if options.sites:
@@ -626,6 +628,70 @@ class Discovery:
             if site not in options.sites:
                 return self._note_scope(f"it is at site {site}", device)
         return True
+
+    def _name_gate(self, device: Device, hops: int | None) -> str:
+        """What `[dial]` and `--through` say about this device, if anything (0034).
+
+        The seed is not gated: it is what somebody typed, and every path runs
+        through it. Everything else is somewhere the crawl decided to go.
+        """
+        if hops == 0:
+            return ""
+        rules = self.options.dial_rules
+        return rules.refusal(device.name or _host_of(device)) or rules.gatekept(
+            self._path_to(device)
+        )
+
+    def _hop_gate(self, device: Device, hops: int | None) -> str:
+        """How far out this device is, against the two limits that bound a run."""
+        options = self.options
+        if options.max_hops is not None and (hops is None or hops > options.max_hops):
+            return f"it is more than {options.max_hops} hop(s) out"
+        if device.system_id in self.roster:
+            return ""
+        reach = options.expand_hops
+        if options.max_hops is not None:
+            reach = min(reach, options.max_hops)
+        if hops is None or hops > reach:
+            return f"it is {reach} hop(s) past the seed, outside the fabric"
+        if options.fabric_engine_only and not self._looks_fabric_engine(device):
+            return (
+                "LLDP does not call it a Fabric Engine switch, and this run "
+                "reads Fabric Engine only"
+            )
+        return ""
+
+    def _place(self, device: Device, reported_by: Device) -> None:
+        """How far out this device is, and who led us to it. Written once.
+
+        Once, because both answers are about the first time netmapper heard of
+        a device: the hop count is the shortest way to it that we know, and the
+        path `--through` asks about is the way we actually got there. A device
+        the whole estate reports would otherwise end up as deep, and as
+        downstream, as the last switch to mention it - including the seed,
+        which its own neighbours report straight back at us.
+        """
+        if id(device) in self._hops:
+            return
+        self._hops[id(device)] = self._hops.get(id(reported_by), 0) + 1
+        self._found_by[id(device)] = reported_by
+
+    def _path_to(self, device: Device) -> list[str]:
+        """The names from this device back towards the seed, the seed left out.
+
+        Bounded by the number of devices known, which is the only thing that
+        could go wrong here: parents are written once, so the chain is a tree
+        and the walk cannot loop.
+        """
+        path: list[str] = []
+        walk = device
+        for _ in range(len(self.index.devices) + 1):
+            parent = self._found_by.get(id(walk))
+            if parent is None:  # the seed itself: on every path, so never a gate
+                break
+            path.append(walk.name or _host_of(walk))
+            walk = parent
+        return path
 
     def _looks_fabric_engine(self, device: Device) -> bool:
         """Does what a neighbour said about this box sound like Fabric Engine?

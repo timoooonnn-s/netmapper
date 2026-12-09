@@ -59,13 +59,72 @@ bundle of its own. Unpack it next to netmapper's folder, or install it;
 netmapper's unpacker says which of the two the host is in.
 [REFERENCE](docs/REFERENCE.md#the-bundle) has it in full.
 
+## Telling it about your estate
+
+`netmapper.toml` is optional and everything in it has a working default, but two
+sections are worth the five minutes, because they are what this tool cannot
+discover - your naming standard:
+
+```toml
+[roles]                                   # what a name says a box probably is
+switch = ["??-??-s00-??*"]                #   ? any char   x any letter
+router = ["??-??-j00-??*", "??-??-c00-??*"]  #   0 any digit  * the domain
+firewall = ["fw-???-???*"]
+loadbalancer = ["adc-???-???*"]
+
+[dial]                                    # who this tool may log in to
+only = ["??-??-s00-??*"]                  #   nothing but switches, to start
+never = ["fw-???-???*", "adc-???-???*"]   #   whatever else says otherwise
+```
+
+`[roles]` is what makes the hundred devices around the fabric that nobody logs
+in to readable - each drawn as what its name says it probably is, marked with a
+`?`, because a naming convention is a convention and not evidence. `[dial]` is
+the hard limit: `never` beats everything, it binds the fabric too, and a device
+it keeps netmapper out of is still on the plan with that line of config named as
+the reason. Both are in
+[REFERENCE](docs/REFERENCE.md#host-name-patterns), with the full pattern
+dialect and the one sharp edge in it.
+
+## Changing what it sends
+
+Every command netmapper runs is in a catalogue, and `commands.toml` is where you
+override one - per platform, per command, **per software release**:
+
+```bash
+netmapper commands > commands.toml   # every command it would send, as a file
+```
+
+Keep the lines you want to own, delete the rest. A release block only applies to
+the boxes that reported a matching release:
+
+```toml
+[fabric_engine.release."8.*"]
+lacp = "show lacp interface all"
+
+[junos]
+probe = "show version brief"
+```
+
+This is for the half of this tool that is somebody else's knowledge: which
+release prints which table, and what a Junos or a Cisco box really answers to -
+ours for Junos are read off documentation and have never run against a real box.
+Ask the person who knows, edit the file, no release of netmapper needed.
+
+**It is still read-only.** Every command in that file must start with `show` or
+`display`, and so must every command that ships; the check runs over both.
+Labels - the `lacp` on the left - are **not** editable: each one feeds a
+particular parser, so a label netmapper does not know is an error rather than a
+round trip nobody reads.
+[REFERENCE](docs/REFERENCE.md#commandstoml) has all of it, 0035 the reasoning.
+
 ## Credentials
 
 Your own, every run. From `NETMAPPER_USER` / `NETMAPPER_PASSWORD`, or asked for
 at the prompt. Never from a file: netmapper refuses to start if it finds
 anything password-shaped in `netmapper.toml`.
 
-## The five commands
+## The six commands
 
 ```bash
 netmapper plan gx-11-s72-p1       # read the network, write a plan
@@ -73,6 +132,7 @@ netmapper find 00:1b:4f:12:34:56  # which switch and port is this on
 netmapper drift                   # what changed since the last plan
 netmapper runs                    # the stored runs
 netmapper show gx-11-s72-p1       # one device, and why it is on the plan
+netmapper commands                # every command it would send, as a file
 ```
 
 - **`plan`** logs in to the seed, learns every fabric member from that one
@@ -84,13 +144,18 @@ netmapper show gx-11-s72-p1       # one device, and why it is on the plan
   software that changed, a port that moved, a VRF that gained prefixes.
 - **`runs`** lists what is in the run store; **`show`** prints one device out of
   a stored run, with the evidence for every line of it.
+- **`commands`** prints every command netmapper would send to every platform, as
+  a `commands.toml` you can edit and keep. See below.
 
 ## The flags worth knowing
 
 | | |
 |---|---|
-| `--depth N` | read nothing more than N hops from the seed |
+| `--depth N` | read nothing more than N hops from the seed. `0` reads the seed alone |
 | `--expand-hops N` | how far past the seed the LLDP crawl may wander (default 2 - the fabric is never cut by this) |
+| `--never-dial PAT` | never log in to a host name like this - the one limit that binds the fabric too |
+| `--dial-only PAT` | log in to nothing else |
+| `--through PAT` | one direction only: read what lies past a device whose name matches |
 | `--fabric-engine-only` | dial Fabric Engine switches and nothing else |
 | `--no-expand` | the fabric only, follow no LLDP |
 | `--anonymize` | pseudonyms instead of names, addresses and serials |

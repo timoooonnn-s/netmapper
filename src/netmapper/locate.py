@@ -29,7 +29,7 @@ import fabric_weft as weft
 
 from .collect import DialFailed, Dialler
 from .commands import Catalogue
-from .model import Device, Plan, Sighting, Status, normalize_mac, short_name
+from .model import Device, Plan, Sighting, Status, host_of, normalize_mac, short_name
 from .platforms.base import collect_steps
 from .platforms.fabric_engine import DEFAULTS as FABRIC_ENGINE_COMMANDS
 from .platforms.fabric_engine import KEY as FABRIC_ENGINE
@@ -169,7 +169,7 @@ class Locator:
 
     def _ask(self, device: Device, answer: Answer) -> _Hit:
         """One session: ARP if it is still needed, then both FDBs."""
-        host = _host_of(device)
+        host = host_of(device)
         if not host:
             return _Hit(note="no address or name to dial")
         if device.platform and device.platform != FABRIC_ENGINE:
@@ -331,7 +331,3 @@ def _is_address(reference: str) -> bool:
     except ValueError:
         return False
     return True
-
-
-def _host_of(device: Device) -> str:
-    return next((address for address in device.addresses if address), "") or short_name(device.name)

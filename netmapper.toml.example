@@ -133,8 +133,3 @@ loadbalancer = ["adc-???-???*"]
 only = ["??-??-s00-??*"]
 # Never, whatever else says otherwise. `never` beats `only`.
 never = ["fw-???-???*", "adc-???-???*"]
-
-# Direction is deliberately not here: `--through PATTERN` is a flag, because
-# "expand toward the other data centre and nowhere else" is true of one run and
-# never of an estate. A stale direction in this file would quietly truncate
-# every run after the day somebody wrote it.

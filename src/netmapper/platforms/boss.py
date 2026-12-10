@@ -81,7 +81,6 @@ AFTER_IDENTITY = ("ports", "neighbours", "pair")
 DIGITS = re.compile(r"(\d+)")
 
 
-
 def port_key(name: str) -> tuple[object, ...]:
     """Sort '7' before '10', and '1/7' before '2/1'."""
     return tuple(int(part) if part.isdigit() else part for part in DIGITS.split(name))
@@ -245,10 +244,6 @@ class Boss:
 # ----------------------------------------------------------------------- helpers
 
 
-
-
-
-
 def _speed_of(device: Device, port: str | None) -> int | None:
     found = device.port(port) if port else None
     return found.speed_mbps if found else None
@@ -258,8 +253,6 @@ def _bundle_of(device: Device, port: str | None) -> int | None:
     """The MLT a port is in, so an LLDP link carries its bundle like an MLT claim."""
     found = device.port(port) if port else None
     return found.mlt_id if found else None
-
-
 
 
 PLATFORM = Boss()

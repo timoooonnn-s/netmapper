@@ -17,11 +17,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
-from ..collect import Candidate
 from ..drift import Drift
 from ..layers import guessed_role, speed_word
 from ..locate import Answer
 from ..model import Device, Finding, Plan, Status
+from ..scope import Candidate
 from ..site import Placement
 
 INDENT = "  "

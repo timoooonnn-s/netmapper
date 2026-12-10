@@ -32,7 +32,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from .collect import Options
 from .names import (
     ROLE_WORDS,
     DialRules,
@@ -42,6 +41,7 @@ from .names import (
     RoleRules,
     parse_patterns,
 )
+from .scope import Options
 from .site import SitePattern, SiteRules
 
 DEFAULT_FILE = "netmapper.toml"
@@ -143,7 +143,6 @@ class Config:
         keep_routes: bool = False,
         dial_only: Sequence[str] = (),
         never_dial: Sequence[str] = (),
-        through: Sequence[str] = (),
     ) -> Options:
         """The discovery options for one run, as this file sets them.
 
@@ -162,7 +161,7 @@ class Config:
             oui_file=self.oui_file,
             keep_routes=keep_routes,
             max_hops=self.depth,
-            dial_rules=_with_flags(self.dial, only=dial_only, never=never_dial, through=through),
+            dial_rules=_with_flags(self.dial, only=dial_only, never=never_dial),
             areas=tuple(areas),
             sites=tuple(only_sites),
             site_rules=self.sites,
@@ -319,20 +318,17 @@ def _patterns(raw: Any, path: Path, where: str) -> tuple[Pattern, ...]:
         raise ConfigError(f"{path}: {where}: {exc}") from exc
 
 
-def _with_flags(
-    rules: DialRules, *, only: Sequence[str], never: Sequence[str], through: Sequence[str]
-) -> DialRules:
+def _with_flags(rules: DialRules, *, only: Sequence[str], never: Sequence[str]) -> DialRules:
     """The file's dial rules plus what this command added. Patterns, not strings,
     so a bad one from the command line fails the same way a bad one in the file
     does.
     """
-    if not (only or never or through):
+    if not (only or never):
         return rules
     try:
         return DialRules(
             only=rules.only + parse_patterns(only),
             never=rules.never + parse_patterns(never),
-            through=rules.through + parse_patterns(through),
         )
     except PatternError as exc:
         raise ConfigError(str(exc)) from exc

@@ -120,7 +120,6 @@ AFTER_IDENTITY = ("ports", "neighbours", "fabric", "routing")
 DIGITS = re.compile(r"(\d+)")
 
 
-
 def port_key(name: str) -> tuple[object, ...]:
     """Sort `1/2` before `1/10`, and anything unparseable last but stably."""
     return tuple(int(part) if part.isdigit() else part for part in DIGITS.split(name))
@@ -484,10 +483,6 @@ class FabricEngine:
 # ----------------------------------------------------------------------- helpers
 
 
-
-
-
-
 def _real(value: str | None) -> str:
     """VOSS prints `N/A` for a field it has no value for; that is not a value."""
     text = (value or "").strip()
@@ -540,8 +535,6 @@ def _addresses(device: Device, output: dict[str, str]) -> None:
 def _speed_of(device: Device, port: str | None) -> int | None:
     found = device.port(port) if port else None
     return found.speed_mbps if found else None
-
-
 
 
 def _vrf(name: str, routes: Sequence[weft.IpRoute], *, keep_routes: bool = False) -> Vrf:

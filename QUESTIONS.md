@@ -130,6 +130,82 @@ message implied (`7d 15:39:06`, and an interface with a space in its name), and
 the fix is tested against both - but I inferred the row's shape from a quoted
 error rather than from a capture, and I would rather be sure.
 
+## 6. `netmapper find` only speaks Fabric Engine, and the captures would fix that
+
+This is the biggest functional hole in the tool, and the only one I cannot
+close on my own.
+
+`find` takes a MAC or an IP and walks the stored plan to the switch the thing
+is actually plugged into. It is the whole answer to "where is this phone", and
+it is the reason the snapshot deliberately keeps no MAC or ARP tables (0022):
+those go stale in minutes, so `find` asks the switch live instead.
+
+Right now it asks three questions, and all three are Fabric Engine's:
+
+| what | the command |
+| --- | --- |
+| address to MAC | `show ip arp` |
+| MAC in a VLAN | `show vlan mac-address-entry` |
+| MAC in an L2 VSN | `show i-sid mac-address-entry` |
+
+Land on a BOSS/ERS or a Junos box and `find` now says so and stops, rather than
+sending VOSS commands to a switch that has never heard of them (0038). That is
+honest, but on a mixed estate it means a find can simply dead-end at the access
+layer, which is exactly where the thing you are looking for is plugged in.
+
+### What it would take
+
+The parsing all lives in fabric-weft and the pattern is established: a parser
+per table per family, `ParseResult` with skipped lines, and the catalogue in
+`commands.toml` so you can correct a command without a release. The work is
+small and boring **once there is something to write it against**. What is
+missing is the output.
+
+**Per family, from one real switch each:**
+
+For **BOSS / ERS** (the access layer, and the one that matters most):
+
+```
+show mac-address-table
+show arp-table
+show vlan interface info
+```
+
+For **Junos**:
+
+```
+show ethernet-switching table
+show arp
+show interfaces descriptions
+```
+
+For either, if the box is stacked or has more than a handful of ports, the
+output of a full table rather than a trimmed one - the thing that breaks a
+table parser is the second page header, the continuation line and the "Total
+entries" footer, none of which show up in a five-row sample.
+
+**How to send them:** the same way as the other captures - paste, or a file per
+command named after it. Anonymised is fine and I will not need real MACs: what
+I need is the column layout, the header, the footer and one row of each kind
+the table can produce (a learned entry, a static one, one on a trunk, one on an
+MLT or LAG if the box has them).
+
+**What I will not do without them.** I could write both from vendor
+documentation, the way BOSS and Junos discovery was written (0031), and label
+the output as doc-derived under 0010. For `find` I do not think that is good
+enough: discovery is a drawing you can look at and sanity-check, while `find`
+is an answer somebody acts on - they walk to a rack and unplug a port. A
+doc-derived column offset that is wrong by one gives a confident wrong port
+number, and there is nothing in the output to tell you it is wrong. So this one
+waits for captures.
+
+**One thing I would decide differently if you disagree:** `find` could fall
+back to reading the *fabric* for the MAC and reporting the nearest fabric
+switch plus "it is somewhere behind this access switch, which I cannot read".
+That is a real partial answer and it would work today on your estate. Say the
+word and I will build it; I left it out because a partial answer that looks
+like a full one is the failure mode I trust least.
+
 ## In flight
 
 - **BOSS/ERS and Junos are written** (0031), from the captures in your other

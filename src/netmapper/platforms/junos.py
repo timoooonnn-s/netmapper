@@ -286,8 +286,4 @@ def _role(model: str) -> Role:
     return next((role for prefix, role in ROLES if lowered.startswith(prefix)), Role.UNKNOWN)
 
 
-
-
-
-
 PLATFORM = Junos()

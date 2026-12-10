@@ -14,9 +14,10 @@ from collections.abc import Callable
 import pytest
 from conftest import Estate
 
-from netmapper import collect
-from netmapper.collect import Discovery, Options, _is_network_gear
+from netmapper.claims import is_endpoint, is_network_gear
+from netmapper.collect import Discovery
 from netmapper.model import Device, Link, Plan, Source, Status
+from netmapper.scope import Options
 from netmapper.site import SitePattern, SiteRules
 
 FE01, FE02, FE03, FE04 = (
@@ -233,7 +234,7 @@ def test_without_expansion_only_the_fabric_is_dialled(lab: Estate) -> None:
     ],
 )
 def test_only_bridges_and_routers_are_worth_a_login(capabilities: str, gear: bool) -> None:
-    assert _is_network_gear(capabilities) is gear
+    assert is_network_gear(capabilities) is gear
 
 
 # --------------------------------------------------------------------- scope
@@ -385,8 +386,8 @@ def test_lldp_capabilities_are_read_in_both_notations(
     """`rB / rB` is a router-capable bridge, and netmapper used to read it as
     neither - so an ERS's neighbours were never crawled through (0036).
     """
-    assert collect._is_network_gear(capabilities) is gear
-    assert collect._is_endpoint(capabilities) is endpoint
+    assert is_network_gear(capabilities) is gear
+    assert is_endpoint(capabilities) is endpoint
 
 
 def test_a_phone_is_a_count_on_a_port_not_a_node(estate: BuildEstate) -> None:

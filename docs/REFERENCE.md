@@ -69,7 +69,6 @@ no files were written. Drop --dry-run to do it, or narrow it first:
 | `--with-endpoints` | draw the phones, printers and servers LLDP mentions as devices of their own, instead of counting them on the port they were seen on |
 | `--dial-only PATTERN` | log in to nothing but host names matching this (repeatable; adds to `[dial] only`) |
 | `--never-dial PATTERN` | never log in to a host name matching this (repeatable; adds to `[dial] never`). Beats `--dial-only` |
-| `--through PATTERN` | one direction only: a device is read if it, or anything between it and the seed, matches (repeatable) |
 | `--area AREA` | only read this SPB area (repeatable) |
 | `--site SITE` | only read this site, as `netmapper.toml` resolves site names (repeatable) |
 | `--workers N` | sessions at a time. Default 4 |
@@ -92,16 +91,15 @@ at unknown distance is read, which is the whole point of 0006. With a `--depth`,
 roster and not dialled. This is why `--depth 1` from a fabric switch reads its
 neighbours and not two hundred switches.
 
-**The name gates bind the fabric too.** `--never-dial`, `--dial-only` and
-`--through` are somebody saying which boxes are theirs to log in to, and that
-holds wherever a box sits (0034). Patterns are the dialect in
+**The name gates bind the fabric too.** `--never-dial` and `--dial-only` are
+somebody saying which boxes are theirs to log in to, and that holds wherever a
+box sits (0034). Patterns are the dialect in
 [host name patterns](#host-name-patterns).
 
-**`--through` asks about the path, not the device.** `--through 'gx-12-*'` reads
-every device whose way back to the seed passes something called `gx-12-*`, and
-leaves the rest of the estate on the plan unread. The seed itself is never a
-gate: everything is reached through the seed, so a `--through` that matches it
-would restrict nothing.
+There was a third, `--through`, which gated on the chain of devices between a
+box and the seed rather than on the box. Nobody could work out what it would
+include without replaying the crawl in their head, which is the opposite of
+what a scope flag is for. It is gone (0040).
 
 **A run cannot loop.** Every device is interned once, by system id, address,
 name and MAC; only a device that has not been read is ever dialled. A cycle in
@@ -399,8 +397,7 @@ never = ["fw-???-???*", "adc-???-???*"]  # whatever else says otherwise
 what is **drawn**: a device netmapper may not dial is on the plan from what its
 neighbours said, with the pattern that kept it out named in the findings. The
 flags `--dial-only` and `--never-dial` add to these lists; nothing removes from
-them. Direction is not here on purpose - `--through` is a flag, because it is
-true of one run and never of an estate.
+them.
 
 Anything password-shaped in this file is a hard error, not a warning. There is
 no key for credentials and never will be.

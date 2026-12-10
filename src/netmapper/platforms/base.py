@@ -149,6 +149,7 @@ def collect_steps(
             device.problems.append(f"{command}: {exc}")
     return output
 
+
 RecordT = TypeVar("RecordT")
 Parse = Callable[..., "weft.ParseResult[RecordT]"]
 

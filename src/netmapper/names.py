@@ -45,7 +45,7 @@ matches `ga-11-anything`, and `g\\x-11-*` is how you say you meant the letter.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from .model import Device, Evidence, Role, Source, short_name
@@ -218,19 +218,18 @@ class DialRules:
     `never` wins over `only`: one is where somebody thinks the crawl should go,
     the other is a box they know it must stay off.
 
-    `through` is about direction, and is a flag and nothing else. "Expand toward
-    the other data centre and nowhere else" is true of one run, never of an
-    estate, and a stale direction in a config file would quietly truncate every
-    run after the day it was written (0034).
+    There was a third list, `--through`, which gated on the chain of devices
+    between here and the seed rather than on the device in front of it. Nobody
+    could predict what it would include without replaying the crawl in their
+    head, which is the opposite of what a scope flag is for (0040).
     """
 
     only: tuple[Pattern, ...] = ()
     never: tuple[Pattern, ...] = ()
-    through: tuple[Pattern, ...] = ()
 
     @property
     def restricts(self) -> bool:
-        return bool(self.only or self.never or self.through)
+        return bool(self.only or self.never)
 
     def refusal(self, name: str) -> str:
         """Why this name may not be dialled, or "" when it may.
@@ -248,20 +247,6 @@ class DialRules:
         wanted = ", ".join(f'"{pattern.text}"' for pattern in self.only)
         return f"netmapper.toml dials only {wanted}, and this is not one of them"
 
-    def gatekept(self, path: Sequence[str]) -> str:
-        """Why no device on the way here opened the door, or "" when one did.
-
-        `path` is the chain of names from the device back towards the seed, the
-        device's own name first and the seed left out of it: the seed is on
-        every path, so letting it match would make `--through` restrict nothing.
-        """
-        if not self.through:
-            return ""
-        if any(pattern.matches(name) for name in path for pattern in self.through):
-            return ""
-        wanted = ", ".join(f'"{pattern.text}"' for pattern in self.through)
-        return f"nothing on the way to it matched --through {wanted}"
-
     def describe(self) -> str:
         """One clause for the bounds line a run prints before it starts."""
         parts = []
@@ -269,8 +254,6 @@ class DialRules:
             parts.append("only " + ", ".join(pattern.text for pattern in self.only))
         if self.never:
             parts.append("never " + ", ".join(pattern.text for pattern in self.never))
-        if self.through:
-            parts.append("only via " + ", ".join(pattern.text for pattern in self.through))
         return ("dials " + "; ".join(parts)) if parts else ""
 
 

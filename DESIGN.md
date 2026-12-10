@@ -228,7 +228,9 @@ netmapper/
 │   ├── names.py                # host name patterns: what a name says, who may be dialled (0034)
 │   ├── dial.py                 # the adapter onto fabric_weft.session; ICMP here (0024)
 │   ├── model.py                # devices, links, evidence, findings
-│   ├── collect.py              # the four stages of section 3
+│   ├── collect.py              # the four stages of section 3: the run loop and sessions
+│   ├── scope.py                # every limit a run has, and what it says when one bites (0040)
+│   ├── claims.py               # what a neighbour said about a device, and what it means (0040)
 │   ├── platforms/              # base.py, fabric_engine.py, boss.py, junos.py
 │   ├── graph.py                # components, articulation points, bridges
 │   ├── site.py                 # grouping by name prefix and SPB area

@@ -90,6 +90,15 @@ class Role(StrEnum):
 MAC_HEX = re.compile(r"[^0-9a-f]")
 
 
+def host_of(device: Device) -> str:
+    """What to dial. The management address, else any address, else the name.
+
+    The name last and bare: a short host name is what resolves on this estate's
+    jump host, and netmapper adds no domain of its own.
+    """
+    return next((address for address in device.addresses if address), "") or short_name(device.name)
+
+
 def normalize_mac(raw: str | None) -> str:
     """Any MAC notation to `aa:bb:cc:dd:ee:ff`; empty when it is not one."""
     hexs = MAC_HEX.sub("", (raw or "").lower())

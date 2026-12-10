@@ -18,10 +18,11 @@ from collections.abc import Callable
 import pytest
 from conftest import Estate, Refused, Replay
 
-from netmapper.collect import Discovery, Options
+from netmapper.collect import Discovery
 from netmapper.model import Device, Role, Source, Status
 from netmapper.platforms import identify
 from netmapper.platforms.boss import PLATFORM, port_key
+from netmapper.scope import Options
 
 ERS = "ers-7.9-work"
 

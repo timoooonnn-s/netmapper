@@ -25,7 +25,6 @@ transport contract, and the implementation of it comes from the session layer
 
 from __future__ import annotations
 
-import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -35,6 +34,7 @@ from datetime import UTC, datetime
 from typing import Protocol
 
 from . import oui
+from .claims import Reported, absorb_link, claim_id, is_endpoint, is_network_gear, order
 from .model import (
     Device,
     Evidence,
@@ -44,53 +44,14 @@ from .model import (
     RunInfo,
     Source,
     Status,
+    host_of,
     normalize_mac,
     short_name,
 )
-from .names import DialRules, RoleRules
 from .platforms import PLATFORMS
 from .platforms.base import Claim, Collected, FabricMember, Platform, Runner
-from .site import UNNAMED, SiteRules
-
-# LLDP capabilities worth a login attempt: a bridge or a router. The strings are
-# what VOSS prints - `Br / Rt`, `Br / Br` - lower-cased and split on non-letters.
-# What LLDP capability fields mean, in the two notations this estate speaks.
-# Words first (VOSS: `Br / Rt`), then single letters for anything short that is
-# not a word (BOSS: `rB / rB`, Cisco's legend: B bridge, R router, T telephone,
-# W WLAN AP, P repeater, S station, C DOCSIS, O other, H host).
-CAPABILITY_WORDS = {
-    "br": "bridge",
-    "bridge": "bridge",
-    "switch": "bridge",
-    "rt": "router",
-    "rtr": "router",
-    "router": "router",
-    "telephone": "telephone",
-    "phone": "telephone",
-    "station": "station",
-    "host": "station",
-    "wlan": "wlan",
-    "ap": "wlan",
-    "repeater": "repeater",
-    "docsis": "docsis",
-    "other": "other",
-}
-CAPABILITY_LETTERS = {
-    "b": "bridge",
-    "r": "router",
-    "t": "telephone",
-    "s": "station",
-    "h": "station",
-    "w": "wlan",
-    "p": "repeater",
-    "c": "docsis",
-    "o": "other",
-}
-# Worth a login: it routes or it bridges.
-GEAR_CAPABILITIES = frozenset({"bridge", "router"})
-# Not infrastructure, whatever else it also claims to be: on no layer (0007),
-# and `find` is what answers where they are plugged in (0022).
-ENDPOINT_CAPABILITIES = frozenset({"telephone", "station", "wlan", "docsis"})
+from .scope import Candidate, Options, Scope
+from .site import UNNAMED
 
 
 class DialFailed(Exception):
@@ -118,109 +79,6 @@ class Dialler(Protocol):
     def reachable(self, host: str) -> bool: ...
 
     def open(self, host: str, *, device_type: str = "") -> Runner: ...
-
-
-@dataclass
-class Options:
-    """The knobs discovery has. `config` builds this; the defaults are the estate.
-
-    The two defaults worth knowing: four sessions at a time, not the ten to
-    twenty a tool like this reaches for, and no unattended runs - netmapper runs
-    as a person, under their own credentials, and 150 logins from one host in
-    forty seconds is what reconnaissance looks like to a SOC (0021). A sweep
-    that takes four minutes costs nothing worth having.
-    """
-
-    workers: int = 4  # sessions at once; a bounded pool, never one per device
-    pace: float = 0.0  # seconds each session waits before it opens (0021)
-    # A guard against a runaway crawl, not a target: 150+ nodes is the plan
-    # (0012), so 200 leaves room for an estate that grew without leaving room
-    # for a crawl that got loose. It counts sessions, not nodes - a roster of a
-    # thousand members costs nothing to know about, and logging in to a thousand
-    # boxes is a different matter (0028).
-    max_sessions: int = 200
-    # How far past the seed the LLDP crawl may wander, in hops. The fabric is
-    # not subject to it: its members are named by the roster from one login, so
-    # reading all of them is bounded and known in advance (0006). Everything
-    # else is a walk into a network nobody measured, which is the one way a run
-    # can take all afternoon, so it stops close by unless told otherwise (0028).
-    expand_hops: int = 2
-    # Read Fabric Engine and nothing else: the family netmapper is sure of
-    # (0011). A device LLDP calls something else is never dialled; one that
-    # turns out to be something else is left after the banner, before any
-    # command runs (0028).
-    oui_file: str | None = None  # a local IEEE file, if one is configured (0005)
-    # Keep every VRF's prefixes rather than a count (0027). Off, because it
-    # is the one option that changes the size of an artifact by an order of
-    # magnitude; it changes no command and costs no extra second.
-    keep_routes: bool = False
-
-    # Read the seed, then stop and say what a real run would do next. One
-    # session, no files, no second guess about where this thing goes (0036).
-    dry_run: bool = False
-    # Seconds the whole run may spend opening sessions. 0 is no limit. A wall
-    # clock, not a device count: "it will not be in your network longer than
-    # five minutes" is the sentence a change board wants (0036).
-    budget_seconds: float = 0.0
-    # Draw the phones and printers LLDP mentions as nodes of their own. Off,
-    # because an estate has thousands of them, they are on no layer (0007) and
-    # they are what `find` answers live (0022). What is kept either way is a
-    # count per port (`Port.endpoints`).
-    with_endpoints: bool = False
-    # Log in to the fabric members the roster names, as opposed to drawing them
-    # from the roster alone. Off is one login for a whole fabric's names and
-    # nicknames, which is a map of where you are for the price of one session.
-    read_fabric: bool = True
-    # Narrow the run to the site the seed turns out to be at, once it has been
-    # read. `sites` cannot say that up front: the seed is often an address, and
-    # a site comes from a name (0036).
-    seed_site_only: bool = False
-
-    # Scope. Empty means everything; a device outside it is on the plan from
-    # what its neighbours said and is never dialled. Hitting a limit is a
-    # finding, never a silent stop (0012).
-    max_hops: int | None = None  # hops from the seed
-    areas: tuple[str, ...] = ()  # SPB areas to read
-    sites: tuple[str, ...] = ()  # site labels to read, as `site` resolves them
-    site_rules: SiteRules = field(default_factory=SiteRules)
-    # Host names this run may and may not log in to (0034). The only scope gate
-    # that also binds the fabric: a hop limit is a guess about how far is too
-    # far, and this is somebody stating which boxes are not ours to touch.
-    dial_rules: DialRules = field(default_factory=DialRules)
-    # What a name says a device is (0034). Discovery reads these for one
-    # decision only: a box whose name is a switch here is network gear even if
-    # its LLDP said nothing about being one, so it is a node and not an
-    # endpoint. The plan's own classification is `cli`'s, after the run.
-    role_rules: RoleRules = field(default_factory=RoleRules)
-
-    @property
-    def reach(self) -> int:
-        """How far the LLDP crawl really goes, which is the tighter of the two.
-
-        The two hop limits are not independent and this is where that stops
-        being a surprise: `--depth 3` with the default `--expand-hops 2` reads
-        no further than `--expand-hops 2` alone (0036).
-        """
-        if self.max_hops is None:
-            return self.expand_hops
-        return min(self.expand_hops, self.max_hops)
-
-
-@dataclass(frozen=True)
-class Candidate:
-    """A device a run would open a session to next, and why it would.
-
-    What `--dry-run` reports. The whole point is that it is produced by the
-    same code that decides who gets dialled - a preview assembled by a second
-    implementation would be a preview that lies (0036).
-    """
-
-    label: str
-    address: str
-    hops: int
-    why: str  # "a fabric member" | "LLDP calls it a bridge or a router"
-    role: str = ""  # what its name suggests, if anything (0034)
-    platform: str = ""  # what a neighbour's description suggests, if anything
 
 
 @dataclass
@@ -316,18 +174,6 @@ class Index:
         )
 
 
-@dataclass
-class _Reported:
-    """One claim and the device that made it.
-
-    The device, not its id: a device is re-keyed when it turns out to have a
-    system id, and a claim must not be left pointing at the name it had before.
-    """
-
-    by: Device
-    claim: Claim
-
-
 class Discovery:
     """One run. Hold one, call `run` once; the state here is that run's state."""
 
@@ -352,20 +198,16 @@ class Discovery:
         # silence otherwise, and silence is indistinguishable from a hang (0028).
         self.progress = progress
         self.index = Index()
-        self.reports: list[_Reported] = []
+        self.reports: list[Reported] = []
         self.roster: dict[str, FabricMember] = {}
         self.sessions = 0
-        self._dialable: set[int] = set()  # id() of devices LLDP called network gear
-        self._hops: dict[int, int] = {}  # id() of device -> hops from the seed
-        # id() of device -> the device that led us to it. Only for `--through`,
-        # which is a question about the path to a device rather than about the
-        # device (0034). The seed has no parent, and nothing else gets a second
-        # one: the first device to name something is the way we got there.
-        self._found_by: dict[int, Device] = {}
+        # Every limit this run was given, and the book-keeping they need. The
+        # roster is handed over by reference: membership arrives in the first
+        # session and the gates have to see it as it grows (0006).
+        self.scope = Scope(self.options, self.roster)
         # Sessions are counted from worker threads when a wrong profile costs a
         # second login, so the counter needs a lock around it (0032).
         self._lock = threading.Lock()
-        self._out_of_scope: dict[str, list[str]] = {}  # why -> device labels
         # Wall clock, for the time budget and the estimate a wave is announced
         # with. `monotonic`, because a run must not care what NTP does to the
         # clock halfway through it.
@@ -391,7 +233,7 @@ class Discovery:
 
         self._began = time.monotonic()
         first = self.index.add(Device(id=seed, mgmt_address=seed))
-        self._hops[id(first)] = 0
+        self.scope.start_at(first)
         self._waves(self._within_sessions([first]))
 
         read = sum(1 for device in self.index.devices if device.status is Status.READ)
@@ -449,8 +291,8 @@ class Discovery:
         self.candidates = [
             Candidate(
                 label=device.label,
-                address=_host_of(device),
-                hops=self._hops.get(id(device), 0),
+                address=host_of(device),
+                hops=self.scope.hops_to(device),
                 why=(
                     "a fabric member"
                     if device.system_id in self.roster
@@ -504,7 +346,7 @@ class Discovery:
         return f", about {spoken(seconds)}" if seconds >= 30 else ""
 
     def _findings(self) -> list[Finding]:
-        return [*self._stopped_findings(), *self._scope_findings()]
+        return [*self._stopped_findings(), *self.scope.findings()]
 
     def _stopped_findings(self) -> list[Finding]:
         """A plan that is not the whole picture says so on itself, not in a log."""
@@ -553,7 +395,7 @@ class Discovery:
             # Not a session, so not timed and not announced: a device the
             # budget never reached is a scope note, not a line claiming it was
             # read in 0.0s.
-            self._note_scope("the time budget ran out before its turn", device)
+            self.scope.note("the time budget ran out before its turn", device)
             return None
         began = time.monotonic()
         try:
@@ -636,7 +478,7 @@ class Discovery:
         old.close()
         with self._lock:
             if self.sessions >= self.options.max_sessions:
-                self._note_scope(
+                self.scope.note(
                     f"it is a {platform.key} device and the session limit left no room "
                     "to open it again with the right profile",
                     device,
@@ -651,7 +493,7 @@ class Discovery:
 
         Which of the two failed is what the plan shows.
         """
-        host = _host_of(device)
+        host = host_of(device)
         if not host:
             device.problems.append("no address or name to dial")
             return None
@@ -731,7 +573,7 @@ class Discovery:
                 "[[site]] in netmapper.toml, or say which one with --site",
             )
             return
-        self.options.sites = (site,)
+        self.scope.confine_to(site)
         self._say(f"the seed is at {site}; this run stays there")
 
     def _absorb(self, device: Device, collected: Collected | None) -> None:
@@ -744,7 +586,7 @@ class Discovery:
         if device.system_id and device.id != device.system_id:
             device.id = device.system_id
         self.index.add(device)
-        if self._hops.get(id(device)) == 0:
+        if self.scope.hops.get(id(device)) == 0:
             self._narrow_to_seed_site(device)
         if collected is None:
             return
@@ -754,7 +596,7 @@ class Discovery:
             self._fabric_node(member, reported_by=device)
 
         for claim in collected.claims:
-            self.reports.append(_Reported(by=device, claim=claim))
+            self.reports.append(Reported(by=device, claim=claim))
             self._seen_node(claim, reported_by=device)
 
     def _fabric_node(self, member: FabricMember, *, reported_by: Device) -> None:
@@ -780,7 +622,6 @@ class Discovery:
                     area=member.area,
                 )
             )
-        self._found_by.setdefault(id(known), reported_by)
         if known.status is Status.SEEN:
             known.name = known.name or member.host_name
             known.nickname = known.nickname or member.nickname
@@ -808,7 +649,7 @@ class Discovery:
             if claim.source is Source.ISIS:
                 adjacent = self.index.resolve(claim)
                 if adjacent is not None:
-                    self._place(adjacent, reported_by)
+                    self.scope.place(adjacent, reported_by)
             return
         known = self.index.resolve(claim)
         if known is None and not self._is_gear(claim):
@@ -817,7 +658,7 @@ class Discovery:
         if known is None:
             known = self.index.add(
                 Device(
-                    id=_claim_id(claim),
+                    id=claim_id(claim),
                     name=claim.remote_name,
                     mgmt_address=claim.remote_address,
                     base_mac=normalize_mac(claim.remote_mac),
@@ -825,9 +666,9 @@ class Discovery:
                     vendor=oui.lookup(claim.remote_mac, self.options.oui_file).vendor,
                 )
             )
-        self._place(known, reported_by)
-        if _is_network_gear(claim.remote_capabilities):
-            self._dialable.add(id(known))
+        self.scope.place(known, reported_by)
+        if is_network_gear(claim.remote_capabilities):
+            self.scope.call_gear(known)
         if known.status is Status.SEEN:
             known.name = known.name or claim.remote_name
             known.mgmt_address = known.mgmt_address or claim.remote_address
@@ -852,7 +693,7 @@ class Discovery:
         than a map with a few printers on it (0005). What is dropped becomes a
         count on the port it was seen on (0007, 0022, 0036).
         """
-        if self.options.with_endpoints or not _is_endpoint(claim.remote_capabilities):
+        if self.options.with_endpoints or not is_endpoint(claim.remote_capabilities):
             return True
         # It called itself a phone, a station or an access point. The one thing
         # that overrules that is the operator's own naming standard (0034).
@@ -877,168 +718,17 @@ class Discovery:
         return [
             device
             for device in self.index.devices
-            if device.status is Status.SEEN and self._worth_dialling(device) and _host_of(device)
+            if device.status is Status.SEEN
+            and self.scope.worth_dialling(device)
+            and host_of(device)
         ]
 
     def _within_sessions(self, wave: list[Device]) -> list[Device]:
         """Trim a wave to the session cap, leaving the rest of it `SEEN`."""
         room = max(0, self.options.max_sessions - self.sessions)
         for device in wave[room:]:
-            self._note_scope("the session limit was reached", device)
+            self.scope.note("the session limit was reached", device)
         return wave[:room]
-
-    def _worth_dialling(self, device: Device) -> bool:
-        """Is this device ours to read, and is it inside the scope we were given?
-
-        A fabric member is ours by definition (0006), subject to `--depth` like
-        everything else (0037). Anything else needs LLDP to have called it a
-        bridge or a router.
-
-        How far the crawl goes is **not** decided here, deliberately. There used
-        to be a boolean as well as a hop count, and a device the boolean stopped
-        was dropped here without a word - no out-of-scope finding, nothing on
-        the plan, which is exactly what 0012 says must not happen. There is one
-        limit now, `--expand-hops`, and it is enforced where every other limit
-        is enforced, by the gate that writes down what it refused (0039).
-        """
-        if device.system_id not in self.roster and not self._gear(device):
-            return False
-        return self._in_scope(device)
-
-    def _gear(self, device: Device) -> bool:
-        return id(device) in self._dialable
-
-    def _in_scope(self, device: Device) -> bool:
-        """The scope gates, cheapest and most certain first.
-
-        A fabric member is exempt from `--expand-hops`, which bounds the LLDP
-        crawl: the roster names every member from one login, so reading the
-        fabric is bounded whatever its diameter (0006, 0028). It is exempt from
-        nothing else - not `--depth` (0037), and not the name gates, which are
-        somebody writing down which boxes are not ours to touch (0034).
-        """
-        options = self.options
-        hops = self._hops.get(id(device))
-
-        for refusal in (
-            self._name_gate(device, hops),
-            self._hop_gate(device, hops),
-        ):
-            if refusal:
-                return self._note_scope(refusal, device)
-        if options.areas and device.area and device.area not in options.areas:
-            return self._note_scope(f"it is in area {device.area}", device)
-        if options.sites:
-            site = options.site_rules.resolve(device)
-            if site not in options.sites:
-                return self._note_scope(f"it is at site {site}", device)
-        return True
-
-    def _name_gate(self, device: Device, hops: int | None) -> str:
-        """What `[dial]` and `--through` say about this device, if anything (0034).
-
-        The seed is not gated: it is what somebody typed, and every path runs
-        through it. Everything else is somewhere the crawl decided to go.
-        """
-        if hops == 0:
-            return ""
-        rules = self.options.dial_rules
-        return rules.refusal(device.name or _host_of(device)) or rules.gatekept(
-            self._path_to(device)
-        )
-
-    def _hop_gate(self, device: Device, hops: int | None) -> str:
-        """How far out this device is, against the limits that bound a run.
-
-        `--depth` counts cabling from the seed and binds everything, the fabric
-        included. A fabric member stays exempt from `--expand-hops`, which is
-        about how far to crawl on LLDP and not about the fabric at all - that
-        is what 0006 meant and all it meant (0037).
-        """
-        options = self.options
-        if hops is None:
-            return self._unplaced_gate(device)
-        if options.max_hops is not None and hops > options.max_hops:
-            return f"it is more than {options.max_hops} hop(s) out"
-        if device.system_id in self.roster:
-            return ""
-        if hops > options.reach:
-            if not options.reach:
-                return "this run follows no LLDP past the seed"
-            return f"it is {options.reach} hop(s) past the seed, outside the fabric"
-        return ""
-
-    def _unplaced_gate(self, device: Device) -> str:
-        """Nothing read has stood next to this device, so nobody knows how far.
-
-        Only the IS-IS roster names these, and reading them is the fabric's own
-        decision to make: with no `--depth` the whole fabric is the point of the
-        tool (0006), and with one, "I do not know how far" is further than the
-        operator asked for (0037).
-        """
-        if device.system_id not in self.roster:
-            return "nothing said how far out it is"
-        if not self.options.read_fabric:
-            return "this run reads the fabric's roster without logging in to it"
-        if self.options.max_hops is not None:
-            return (
-                f"the roster names it, but nothing within {self.options.max_hops} "
-                "hop(s) of the seed is next to it"
-            )
-        return ""
-
-    def _place(self, device: Device, reported_by: Device) -> None:
-        """How far out this device is, and who led us to it. Written once.
-
-        Once, because both answers are about the first time netmapper heard of
-        a device: the hop count is the shortest way to it that we know, and the
-        path `--through` asks about is the way we actually got there. A device
-        the whole estate reports would otherwise end up as deep, and as
-        downstream, as the last switch to mention it - including the seed,
-        which its own neighbours report straight back at us.
-        """
-        if id(device) in self._hops:
-            return
-        self._hops[id(device)] = self._hops.get(id(reported_by), 0) + 1
-        self._found_by[id(device)] = reported_by
-
-    def _path_to(self, device: Device) -> list[str]:
-        """The names from this device back towards the seed, the seed left out.
-
-        Bounded by the number of devices known, which is the only thing that
-        could go wrong here: parents are written once, so the chain is a tree
-        and the walk cannot loop.
-        """
-        path: list[str] = []
-        walk = device
-        for _ in range(len(self.index.devices) + 1):
-            parent = self._found_by.get(id(walk))
-            if parent is None:  # the seed itself: on every path, so never a gate
-                break
-            path.append(walk.name or _host_of(walk))
-            walk = parent
-        return path
-
-    def _note_scope(self, why: str, device: Device) -> bool:
-        """Remember a device the scope kept us out of. Always returns False."""
-        labels = self._out_of_scope.setdefault(why, [])
-        if device.label not in labels:
-            labels.append(device.label)
-        return False
-
-    def _scope_findings(self) -> list[Finding]:
-        """Scope is a flag, not a cap: what it left out is on the plan (0012)."""
-        return [
-            Finding(
-                rule="out-of-scope",
-                severity="info",
-                title=f"{len(labels)} device(s) were not read because {why}",
-                devices=(),
-                evidence=", ".join(sorted(labels)[:12]),
-                advice="They are on the plan from what their neighbours said about them.",
-            )
-            for why, labels in sorted(self._out_of_scope.items())
-        ]
 
     # ------------------------------------------------------------------ the links
 
@@ -1051,12 +741,12 @@ class Discovery:
         there instead of starting a parallel one.
         """
         links: list[Link] = []
-        ordered = sorted(self.reports, key=lambda r: (not r.claim.remote_port, _order(r)))
+        ordered = sorted(self.reports, key=lambda r: (not r.claim.remote_port, order(r)))
         for report in ordered:
             target = self.index.resolve(report.claim)
             if target is None or target is report.by:
                 continue
-            _absorb_link(links, report.by, target, report.claim)
+            absorb_link(links, report.by, target, report.claim)
         for link in links:
             link.sources = tuple(sorted(set(link.sources), key=lambda s: -s.confidence))
             link.reported_by = tuple(sorted(set(link.reported_by)))
@@ -1078,63 +768,6 @@ class Discovery:
 
 
 # ----------------------------------------------------------------------- helpers
-
-
-def _absorb_link(links: list[Link], source: Device, target: Device, claim: Claim) -> None:
-    """Put one claim onto the link it belongs to, creating it if there is none."""
-    a, b = sorted((source.id, target.id))
-    reversed_ends = a != source.id
-    a_port = claim.remote_port if reversed_ends else claim.local_port
-    b_port = claim.local_port if reversed_ends else claim.remote_port
-
-    link = next(
-        (
-            candidate
-            for candidate in links
-            if candidate.ends() == frozenset((a, b))
-            and _fits(candidate.a_port, a_port)
-            and _fits(candidate.b_port, b_port)
-        ),
-        None,
-    )
-    if link is None:
-        link = Link(a=a, b=b)
-        links.append(link)
-
-    link.a_port = link.a_port or a_port
-    link.b_port = link.b_port or b_port
-    link.sources = (*link.sources, claim.source)
-    link.reported_by = (*link.reported_by, source.id)
-    link.tags = (*link.tags, *claim.tags)
-    link.speed_mbps = link.speed_mbps or claim.speed_mbps
-    link.adjacency_state = link.adjacency_state or claim.adjacency_state
-    link.bundle_id = link.bundle_id if link.bundle_id is not None else claim.bundle_id
-    if claim.vrf:
-        link.vrfs = (*link.vrfs, claim.vrf)
-
-
-def _fits(known: str, claimed: str) -> bool:
-    """Two ports describe the same end when either is unknown or they agree."""
-    return not known or not claimed or known == claimed
-
-
-def _order(report: _Reported) -> tuple[float, str, str]:
-    """Stable, and strongest source first, so a run is identical run to run."""
-    return (-report.claim.source.confidence, report.by.id, report.claim.local_port)
-
-
-def _claim_id(claim: Claim) -> str:
-    """A stable id for a device nobody has logged in to.
-
-    The MAC before the address: an unreadable box keeps its chassis MAC and may
-    well get a new address from DHCP between two runs, and drift compares ids.
-    """
-    return (
-        claim.remote_system_id
-        or normalize_mac(claim.remote_mac)
-        or claim.remote_address
-        or short_name(claim.remote_name)
-    )
 
 
 def spoken(seconds: float) -> str:
@@ -1164,58 +797,6 @@ def _described_as(platforms: Sequence[Platform], device: Device) -> str:
     return next(
         (platform.key for platform in platforms if platform.identifies(device.description)), ""
     )
-
-
-def _capabilities(text: str) -> frozenset[str]:
-    """What a device said it is, out of the two notations this estate uses.
-
-    VOSS writes words: `Br / Rt`, supported on the left of the slash, enabled on
-    the right. BOSS writes IEEE flag letters: `rB / rB` is router-capable and
-    bridging, which is a switch - and which the old word match read as neither,
-    so netmapper never crawled through an ERS's neighbours (0036 fixed this).
-    Case is not load-bearing here: supported or enabled, it is a bridge.
-    """
-    said: set[str] = set()
-    for token in re.split(r"[^a-zA-Z]+", text.lower()):
-        if not token:
-            continue
-        if token in CAPABILITY_WORDS:
-            said.add(CAPABILITY_WORDS[token])
-        elif len(token) <= 3:  # a flag field: one letter per capability
-            said.update(
-                CAPABILITY_LETTERS[letter] for letter in token if letter in CAPABILITY_LETTERS
-            )
-    return frozenset(said)
-
-
-def _is_network_gear(capabilities: str) -> bool:
-    """Is this worth a login? Bridge or router, and nothing that says otherwise.
-
-    A phone with a built-in switch port reports bridge **and** telephone, and it
-    is a phone. Saying so costs one login per phone in an estate that has
-    thousands of them, which is what 0007 is about.
-    """
-    said = _capabilities(capabilities)
-    return bool(said & GEAR_CAPABILITIES) and not (said & ENDPOINT_CAPABILITIES)
-
-
-def _is_endpoint(capabilities: str) -> bool:
-    """Did it call itself a phone, a station or an access point?
-
-    An empty answer is not a yes. LLDP capabilities are optional and plenty of
-    switches send none: "no idea" keeps its node, because throwing away a
-    device nobody can describe is how a map loses a switch (0005).
-    """
-    return bool(_capabilities(capabilities) & ENDPOINT_CAPABILITIES)
-
-
-def _host_of(device: Device) -> str:
-    """What to dial. The management address, else any address, else the name.
-
-    The name last and bare: a short host name is what resolves on this estate's
-    jump host, and netmapper adds no domain of its own.
-    """
-    return next((address for address in device.addresses if address), "") or short_name(device.name)
 
 
 def _counts(devices: Iterable[Device], links: Sequence[Link]) -> dict[str, int]:

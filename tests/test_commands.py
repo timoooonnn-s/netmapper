@@ -14,7 +14,7 @@ import pytest
 from conftest import Estate
 
 from netmapper.cli import main
-from netmapper.collect import Discovery, Options
+from netmapper.collect import Discovery
 from netmapper.commands import (
     VERBS,
     Catalogue,
@@ -27,6 +27,7 @@ from netmapper.commands import (
 )
 from netmapper.platforms import PLATFORMS, platforms
 from netmapper.platforms.fabric_engine import DEFAULTS as FABRIC_ENGINE
+from netmapper.scope import Options
 
 SEED = "10.99.0.11"
 LAB = {

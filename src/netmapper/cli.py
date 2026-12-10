@@ -31,7 +31,7 @@ from typing import Any
 from . import anonymize as anonymizer
 from . import commands as command_file
 from . import rules
-from .collect import Dialler, Discovery, Options, spoken
+from .collect import Dialler, Discovery, spoken
 from .config import Config, ConfigError, Credentials, credentials, load
 from .dial import SessionLayerMissing, sessions
 from .drift import compare
@@ -41,6 +41,7 @@ from .locate import Locator
 from .model import SEVERITY_ORDER, Device, Plan, RunInfo
 from .platforms import PLATFORMS, platforms
 from .render import drawio, html, svg, term
+from .scope import Options
 from .site import Placement, place, regroup
 from .store import RunStore, StoreError
 
@@ -180,7 +181,6 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
         keep_routes=args.with_routes,
         dial_only=args.dial_only,
         never_dial=args.never_dial,
-        through=args.through,
     )
     options = _scoped(options, args)
     options = replace(
@@ -620,14 +620,6 @@ def _scope_arguments(sub: argparse.ArgumentParser) -> None:
         default=[],
         metavar="PATTERN",
         help="never log in to host names matching this (repeatable; adds to [dial] never)",
-    )
-    sub.add_argument(
-        "--through",
-        action="append",
-        default=[],
-        metavar="PATTERN",
-        help="expand in one direction only: a device is read if it, or something between "
-        "it and the seed, matches this (repeatable)",
     )
     sub.add_argument(
         "--expand-hops",

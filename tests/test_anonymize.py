@@ -14,7 +14,7 @@ import pytest
 from conftest import Estate
 
 from netmapper.anonymize import Vault, anonymize, leaks
-from netmapper.collect import Discovery, Options
+from netmapper.collect import Discovery
 from netmapper.model import (
     Device,
     Evidence,
@@ -28,6 +28,7 @@ from netmapper.model import (
     Vrf,
 )
 from netmapper.rules import annotate
+from netmapper.scope import Options
 
 BuildEstate = Callable[..., Estate]
 LAB = {f"10.99.0.1{n}": f"fe-9.4-gns3-lab6-fe-0{n}" for n in (1, 2, 3, 4)}

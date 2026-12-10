@@ -16,10 +16,11 @@ from pathlib import Path
 import pytest
 from conftest import Estate
 
-from netmapper.collect import Discovery, Options
+from netmapper.collect import Discovery
 from netmapper.config import ConfigError, load
 from netmapper.model import Device, Role, Source, Status
 from netmapper.names import DialRules, Pattern, PatternError, RoleRules, parse_patterns
+from netmapper.scope import Options
 
 LAB = {
     "10.99.0.11": "fe-9.4-gns3-lab6-fe-01",
@@ -173,30 +174,14 @@ def test_no_lists_at_all_means_no_opinion() -> None:
     rules = DialRules()
     assert rules.restricts is False
     assert rules.refusal("anything") == ""
-    assert rules.gatekept(["anything"]) == ""
-
-
-def test_through_asks_about_the_path_and_not_the_device() -> None:
-    """`--through` is the direction gate: a device is in if it, or anything
-    between it and the seed, matched. The seed is left off the path by the
-    caller, because everything is reached through the seed.
-    """
-    rules = DialRules(through=parse_patterns(["??-12-*"]))
-    assert rules.gatekept(["gx-11-s01-p1"]) != ""
-    assert rules.gatekept(["gx-13-s01-p1", "gx-12-s99-p1"]) == ""
-    assert rules.gatekept(["gx-12-s99-p1"]) == ""
 
 
 def test_the_bounds_line_says_what_the_gates_are() -> None:
     """A run prints its own limits before it opens a session (0028), and a gate
     nobody can see is a gate nobody trusts.
     """
-    rules = DialRules(
-        only=parse_patterns(["??-??-s00-??*"]),
-        never=parse_patterns(["fw-*"]),
-        through=parse_patterns(["??-12-*"]),
-    )
-    assert rules.describe() == "dials only ??-??-s00-??*; never fw-*; only via ??-12-*"
+    rules = DialRules(only=parse_patterns(["??-??-s00-??*"]), never=parse_patterns(["fw-*"]))
+    assert rules.describe() == "dials only ??-??-s00-??*; never fw-*"
 
 
 # ------------------------------------------------------------------- in a run
@@ -237,19 +222,6 @@ def test_only_narrows_a_run_to_the_names_it_lists(lab: Estate) -> None:
 
     assert sorted(lab.dialled) == ["10.99.0.11", "10.99.0.12"]
     assert _unread(plan) == {"fe-03", "fe-04"}
-
-
-def test_through_reads_one_direction_and_leaves_the_rest_on_the_plan(lab: Estate) -> None:
-    """The lab is a star from the seed's point of view, so a `--through` here is
-    "this member and nothing else". The direction is the same question asked of
-    a longer path: `gatekept` is where that is tested.
-    """
-    options = Options(dial_rules=DialRules(through=parse_patterns(["fe-02"])))
-    plan = Discovery(lab, options=options).run(SEED)
-
-    assert sorted(lab.dialled) == ["10.99.0.11", "10.99.0.12"]
-    assert _unread(plan) == {"fe-03", "fe-04"}
-    assert any("--through" in finding.title for finding in plan.findings)
 
 
 def test_the_seed_is_never_gated_by_its_own_name(lab: Estate) -> None:
@@ -302,9 +274,8 @@ def test_a_flag_narrows_what_the_file_said_and_never_widens_it(tmp_path: Path) -
     """
     path = tmp_path / "netmapper.toml"
     path.write_text('[dial]\nnever = ["fw-*"]\n')
-    options = load(path).options(never_dial=["adc-*"], through=["??-12-*"])
+    options = load(path).options(never_dial=["adc-*"])
     assert [p.text for p in options.dial_rules.never] == ["fw-*", "adc-*"]
-    assert [p.text for p in options.dial_rules.through] == ["??-12-*"]
 
 
 def test_the_file_sets_the_depth_and_the_flag_is_layered_on_in_cli(tmp_path: Path) -> None:

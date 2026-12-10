@@ -124,7 +124,29 @@ Your own, every run. From `NETMAPPER_USER` / `NETMAPPER_PASSWORD`, or asked for
 at the prompt. Never from a file: netmapper refuses to start if it finds
 anything password-shaped in `netmapper.toml`.
 
-## The six commands
+## Start here, on a real network
+
+```bash
+netmapper plan gx-11-s72-p1 --dry-run
+```
+
+One login. It reads the seed, then prints every device a real run would log in
+to next and why, and stops - no files, nothing else touched. Narrow it, run it
+again, and when the list is the one you meant, drop `--dry-run`.
+
+```bash
+netmapper plan gx-11-s72-p1 --scope seed      # one session: where am I?
+netmapper plan gx-11-s72-p1 --scope site      # the fabric, this site only
+netmapper plan gx-11-s72-p1 --confirm --for 10m
+```
+
+`--scope seed` is the cheapest useful run there is: one login names every member
+of the fabric from the IS-IS database and draws every neighbour the seed can
+see. `--confirm` asks before each wave of logins (`y`, `a` for all the rest,
+`n` to stop). `--for 10m` stops opening sessions after ten minutes and writes
+what it has.
+
+## The seven commands
 
 ```bash
 netmapper plan gx-11-s72-p1       # read the network, write a plan
@@ -132,6 +154,7 @@ netmapper find 00:1b:4f:12:34:56  # which switch and port is this on
 netmapper drift                   # what changed since the last plan
 netmapper runs                    # the stored runs
 netmapper show gx-11-s72-p1       # one device, and why it is on the plan
+netmapper anonymize               # a shareable copy of a run already taken
 netmapper commands                # every command it would send, as a file
 ```
 
@@ -144,6 +167,9 @@ netmapper commands                # every command it would send, as a file
   software that changed, a port that moved, a VRF that gained prefixes.
 - **`runs`** lists what is in the run store; **`show`** prints one device out of
   a stored run, with the evidence for every line of it.
+- **`anonymize`** makes a pseudonymous copy of a stored run - same shape, same
+  relations, no names, addresses, serials or sites - as a run of its own. The
+  original stays. The mapping back is written nowhere.
 - **`commands`** prints every command netmapper would send to every platform, as
   a `commands.toml` you can edit and keep. See below.
 
@@ -151,8 +177,14 @@ netmapper commands                # every command it would send, as a file
 
 | | |
 |---|---|
-| `--depth N` | read nothing more than N hops from the seed. `0` reads the seed alone |
-| `--expand-hops N` | how far past the seed the LLDP crawl may wander (default 2 - the fabric is never cut by this) |
+| `--dry-run` | read the seed, print what a real run would dial, stop. One session |
+| `--scope WORD` | `seed`, `fabric`, `site` or `estate` - a coherent set of limits in one word |
+| `--confirm` | ask before each wave: `y`, `a` for all the rest, `n` to stop |
+| `--for TIME` | open no new sessions after `90s`, `5m`, `1h` |
+| `--depth N` | read nothing more than N hops from the seed, **fabric included**. `0` reads the seed alone |
+| `--expand-hops N` | how far past the seed the LLDP crawl may wander (default 2) |
+| `--no-fabric` | take the fabric's roster without logging in to its members |
+| `--with-endpoints` | draw phones and printers as devices instead of counting them per port |
 | `--never-dial PAT` | never log in to a host name like this - the one limit that binds the fabric too |
 | `--dial-only PAT` | log in to nothing else |
 | `--through PAT` | one direction only: read what lies past a device whose name matches |
@@ -162,10 +194,15 @@ netmapper commands                # every command it would send, as a file
 | `--with-routes` | keep every prefix in the snapshot - **a much larger file** |
 | `--svg`, `--per-site` | more output formats, more files |
 
+`--depth` and `--expand-hops` are not independent: the LLDP crawl stops at
+whichever is tighter, so `--depth 3` with the default `--expand-hops 2` is the
+same run as neither. The bounds line says which one is actually doing the work.
+
 A run prints its own bounds before it opens a session - the session cap, the
-workers, the hop limits - and a line per wave while it works, so a long sweep
-is never silent. Every flag, every config key and every output file is in
-[REFERENCE](docs/REFERENCE.md).
+workers, the hop limits, the time budget - then a line per device as it is read,
+with how long it took. Ctrl-C, a declined wave and a spent budget all leave a
+plan behind, marked incomplete. Every flag, every config key and every output
+file is in [REFERENCE](docs/REFERENCE.md).
 
 ## What you get
 

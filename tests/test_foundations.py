@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from netmapper import oui
+from netmapper import layout, oui
 from netmapper.config import ConfigError, credentials, load
 from netmapper.graph import Graph
 from netmapper.layout import arrange
@@ -370,7 +370,11 @@ def test_the_command_line_wins_but_an_empty_value_does_not(tmp_path: Path) -> No
 def test_a_site_comes_from_the_name_when_nothing_says_otherwise() -> None:
     rules = SiteRules()
     assert rules.resolve(_device("a", "gx-11-s72-p1")) == "gx-11"
-    assert rules.resolve(_device("b", "labswitch")) == "labswitch"
+    # A name with no site prefix in it places nothing: taking the whole name as
+    # a site is what drew two hundred groups of one box (0038).
+    assert rules.resolve(_device("b", "labswitch")) == "unplaced"
+    assert rules.resolve(_device("c", "unknown-003")) == "unplaced"
+    assert rules.resolve(_device("d", "fr-01-s00-a001")) == "fr-01"
 
 
 def test_a_configured_pattern_wins_over_the_name() -> None:
@@ -526,3 +530,24 @@ def test_a_configured_file_that_is_not_there_falls_back_rather_than_failing(
     missing = tmp_path / "nowhere.csv"
     assert oui.lookup("00:04:96:12:34:56", missing).vendor  # the shipped table still answers
     assert oui.lookup("aa:bb:ce:00:00:01", missing).vendor == ""
+
+
+def test_a_big_tier_wraps_towards_a_rectangle() -> None:
+    """Six to a row is right for a handful of cores and wrong for two hundred
+    access switches: that is a column thirty rows deep on a canvas nothing fits
+    on (0038).
+    """
+    assert layout._wrap_at(4) == layout.TIER_WRAP
+    assert layout._wrap_at(6) == layout.TIER_WRAP
+    wide = layout._wrap_at(200)
+    assert wide > layout.TIER_WRAP
+    assert wide * wide >= 200  # it is a rectangle, not a column
+
+
+def test_a_link_ends_at_the_border_of_its_box_not_in_the_middle() -> None:
+    """Boxes are painted over the links, so a line drawn centre to centre and
+    passing behind three other boxes looks like three lines starting nowhere.
+    """
+    box = layout.Box(device_id="a", x=0, y=0, width=100, height=50)
+    assert layout._edge(box, (50, 25), (500, 25)) == (100, 25)
+    assert layout._edge(box, (50, 25), (50, 500)) == (50, 50)

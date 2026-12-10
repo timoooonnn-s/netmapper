@@ -67,13 +67,23 @@ class SiteRules:
         return self._from_segments(name)
 
     def _from_segments(self, name: str) -> str:
+        """The site prefix of a host name, when the name actually has one.
+
+        A name has to have more segments than we take, or there is nothing left
+        in it to identify the device and what we took was never a site - it was
+        the whole name. `fr-01-s00-a001` is a device at `fr-01`; `unknown-003`
+        and `sepa1b2c3` are devices nobody can place.
+
+        This is not a nicety. Every distinct answer here is a drawn group, so a
+        name-shaped-like-a-device answer put two hundred boxes in two hundred
+        groups of one, spread the canvas to eight thousand pixels, and drew the
+        links as a star across it (0038).
+        """
         segments = [s for s in SEGMENT.split(name) if s]
-        if not segments:
-            return UNNAMED
         take = max(1, self.fallback_segments)
-        # A name with nothing to split on is its own site, which is right for a
-        # lab or a one-switch location and keeps it out of a shared bucket.
-        return "-".join(segments[:take]) if len(segments) > 1 else segments[0]
+        if len(segments) <= take:
+            return UNNAMED
+        return "-".join(segments[:take])
 
 
 @dataclass(frozen=True)

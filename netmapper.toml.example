@@ -54,7 +54,42 @@ patterns = ["fe-0*"]
 # without the flag, the fabric is read whole and the LLDP crawl stops at
 # `expand_hops`.
 #
+# Note that the two limits interact: the crawl stops at whichever of `depth` and
+# `expand_hops` is tighter, so `depth = 3` with `expand_hops = 2` is the same
+# run as `expand_hops = 2` on its own. The bounds line a run prints says which
+# one is doing the work (0036).
+#
 # depth = 2
+
+# How far to go, in one word, as a default for `--scope`. The individual
+# settings above and the flags still win.
+#
+#   seed    one login: this switch, with its whole fabric and its neighbours
+#           named and drawn but never dialled. "Where am I", cheaply.
+#   fabric  the fabric read properly, no LLDP crawl at all.
+#   site    the fabric and its neighbours, but only at the site the seed turns
+#           out to be at - worked out after the seed has been read, because a
+#           site comes from a name and a seed is usually an address.
+#   estate  as far as the hop limits allow. The default.
+#
+# scope = "seed"
+
+# Ask before each wave of logins: y for this one, a for all the rest, n to stop
+# and keep what has been read. Worth leaving on in a production estate - it is
+# the difference between a tool that may log in to two hundred switches and a
+# tool that asks you first (0036).
+confirm = true
+
+# Stop starting new sessions after this many seconds, however much is left to
+# read. What was read is still written, with a finding saying it is incomplete.
+# 0 is no limit.
+# max_time = 300
+
+# Draw the phones, printers and servers LLDP mentions as devices of their own.
+# Off by default: an estate has thousands of them, they are on no layer, and
+# `netmapper find` answers where one is plugged in by asking the switch, live
+# (0007, 0022, 0038). What is kept either way is a count per port.
+# with_endpoints = false
 
 # ---------------------------------------------------------------------------
 # What the host names on this estate mean.

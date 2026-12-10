@@ -17,7 +17,10 @@ from pathlib import Path
 import pytest
 from conftest import Estate
 
+from netmapper import cli
 from netmapper.cli import main
+from netmapper.model import Device, Plan, Status
+from netmapper.store import RunStore
 
 LAB = {
     "10.99.0.11": "fe-9.4-gns3-lab6-fe-01",
@@ -132,8 +135,11 @@ def test_plan_says_what_it_will_do_before_it_does_it(
     printed = capsys.readouterr().err
     assert "at most 200 sessions" in printed
     assert "4 at a time" in printed
-    assert "nothing more than 3 hop(s) out" in printed
-    assert "LLDP expansion stops 2 hop(s) out" in printed
+    assert "nothing more than 3 hop(s) out, the fabric included" in printed
+    assert "the LLDP crawl stops 2 hop(s) out" in printed
+    # The two limits interact, and the looser of them is a lie about what the
+    # run will do: say which one is actually doing the work (0036).
+    assert "--depth 3 is not the binding limit here: --expand-hops 2 is" in printed
     assert "Fabric Engine only" in printed
     assert "wave 1: 1 to read" in printed
     assert "read 4 of 4 devices in 4 session(s)" in printed
@@ -301,3 +307,134 @@ def test_find_says_where_it_looked_when_it_finds_nothing(
     capsys.readouterr()
     assert run(["find", "00:11:22:33:44:55", "--no-dns"], plans, lab) == 1
     assert "not found" in capsys.readouterr().out
+
+
+# ------------------------------------------------------- knowing what it will do
+
+
+def test_a_dry_run_lists_what_it_would_dial_and_writes_nothing(
+    lab: Estate, plans: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One session, then the list. The whole point is that narrowing and trying
+    again costs one login, so the scope can be settled before anything sweeps
+    (0036).
+    """
+    code = run(["plan", SEED, "--dry-run"], plans, lab)
+    printed = capsys.readouterr()
+    assert code == 0
+    assert "a real run would log in to 3 device(s) next" in printed.out
+    assert "because a fabric member" in printed.out
+    assert "no files were written" in printed.out
+    assert not files(plans, "run.json")
+
+
+def test_scope_seed_opens_exactly_one_session(
+    lab: Estate, plans: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`--scope seed` is a map of where you are for the price of one login: the
+    roster names every fabric member, and none of them is dialled (0036).
+    """
+    run(["plan", SEED, "--scope", "seed"], plans, lab)
+    printed = capsys.readouterr()
+    assert "read 1 of 4 devices in 1 session(s)" in printed.err
+    assert "the seed and nothing else" in printed.err
+
+
+def test_depth_zero_still_names_the_fabric(lab: Estate, plans: Path) -> None:
+    run(["plan", SEED, "--depth", "0"], plans, lab)
+    plan = _latest(plans)
+    assert len(plan.devices) == 4
+    assert sum(1 for d in plan.devices.values() if d.status is Status.READ) == 1
+
+
+def test_a_time_budget_stops_the_run_and_keeps_the_plan(
+    lab: Estate, plans: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A budget of nothing stops after the first wave, and what was read is
+    still a plan - it says on itself that there is less of it (0036).
+    """
+    run(["plan", SEED, "--for", "0.001s"], plans, lab)
+    plan = _latest(plans)
+    assert "time budget" in plan.run.stopped
+    assert not plan.run.complete
+    assert any(finding.rule == "run-stopped" for finding in plan.findings)
+
+
+def test_a_bad_time_budget_is_a_one_line_error(
+    lab: Estate, plans: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(["plan", SEED, "--for", "soon"], plans, lab) == 2
+    assert "not a length of time: 'soon'" in capsys.readouterr().err
+
+
+def _latest(plans: Path) -> Plan:
+    return RunStore(plans).load("latest")
+
+
+def test_a_stored_run_can_be_anonymised_afterwards(
+    lab: Estate, plans: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The plan worth sharing is usually one that was taken days ago for another
+    reason, so the decision to pseudonymise cannot only be available before the
+    sweep. Both runs survive; the mapping back is written nowhere (0038).
+    """
+    run(["plan", SEED], plans, lab)
+    real = _latest(plans)
+    capsys.readouterr()
+
+    assert run(["anonymize"], plans) == 0
+    printed = capsys.readouterr().out
+    assert "the mapping back to the real names was not written anywhere" in printed
+
+    copy = _latest(plans)
+    assert copy.run.run_id != real.run.run_id
+    assert copy.run.anonymized
+    assert len(copy.devices) == len(real.devices)
+    assert len(copy.links) == len(real.links)
+    real_names = {device.name for device in real.devices.values() if device.name}
+    assert not real_names & {device.name for device in copy.devices.values()}
+    assert len(files(plans, "run.json")) == 2
+
+
+# ---------------------------------------------------------- asking before a wave
+
+
+def _wave(count: int) -> list[Device]:
+    return [Device(id=f"d{i}", name=f"sw-{i:02d}") for i in range(count)]
+
+
+def test_the_wave_prompt_takes_yes_no_all_and_list(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`a` is the one that matters: a sweep somebody trusts should not have to
+    be agreed to eleven times (0036).
+    """
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    answers = iter(["y", "l", "n", "a"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+
+    ask = cli._asker()
+    assert ask(2, _wave(3), 0) is True  # y
+    assert ask(3, _wave(2), 0) is False  # l lists them, then n
+    assert "sw-00" in capsys.readouterr().err
+    assert ask(4, _wave(9), 0) is True  # a
+    assert ask(5, _wave(90), 0) is True  # and never asks again
+    assert list(answers) == []
+
+
+def test_nobody_is_asked_when_nobody_is_watching(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A piped run must never block on a question nobody can see (0036)."""
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    monkeypatch.setattr(
+        "builtins.input", lambda _: pytest.fail("a run with no terminal must not ask")
+    )
+    assert cli._asker()(2, _wave(3), 0) is True
+
+
+def test_an_estimate_is_only_offered_when_it_is_worth_saying(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    cli._asker()(2, _wave(3), 95)
+    assert "about 1m 35s" in capsys.readouterr().err

@@ -63,6 +63,10 @@ FILE_KEYS = frozenset(
         "max_sessions",
         "depth",
         "expand_hops",
+        "confirm",
+        "max_time",
+        "with_endpoints",
+        "scope",
         "oui_file",
         "site",
         "roles",
@@ -114,7 +118,15 @@ class Config:
     workers: int = 4
     pace: float = 0.0
     max_sessions: int = 200
-    depth: int | None = None  # hops from the seed; None is no limit of its own
+    depth: int | None = None
+    # Ask before each wave of logins. In the file as well as on the command
+    # line, because somebody who wants to be asked wants to be asked every time,
+    # not whenever they remember the flag (0036).
+    confirm: bool = False
+    # Seconds a run may spend opening sessions; 0 is no limit.
+    max_time: float = 0.0
+    with_endpoints: bool = False
+    scope: str = ""  # hops from the seed; None is no limit of its own
     expand_hops: int = 2
     oui_file: str | None = None
     commands: str | None = None  # a commands.toml, if it is not beside this file
@@ -157,6 +169,9 @@ class Config:
             areas=tuple(areas),
             sites=tuple(only_sites),
             site_rules=self.sites,
+            role_rules=self.roles,
+            with_endpoints=self.with_endpoints,
+            budget_seconds=self.max_time,
         )
 
     def with_overrides(self, **overrides: object) -> Config:
@@ -215,11 +230,22 @@ def _from_raw(raw: dict[str, Any], path: Path) -> Config:
         expand_hops=_whole(raw, "expand_hops", path, 2, least=0),
         oui_file=_text(raw, "oui_file", path) or None,
         commands=_text(raw, "commands", path) or None,
+        confirm=_flag(raw, "confirm", path),
+        max_time=_number(raw, "max_time", path, 0.0),
+        with_endpoints=_flag(raw, "with_endpoints", path),
+        scope=_text(raw, "scope", path),
         sites=_sites(raw.get("site", []), path),
         roles=_roles(raw.get("roles", {}), path),
         dial=_dial(raw.get("dial", {}), path),
         source=path,
     )
+
+
+def _flag(raw: dict[str, Any], key: str, path: Path) -> bool:
+    value = raw.get(key, False)
+    if not isinstance(value, bool):
+        raise ConfigError(f"{path}: {key} must be true or false, not {value!r}")
+    return value
 
 
 def _sites(raw: Any, path: Path) -> SiteRules:

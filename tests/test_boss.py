@@ -319,7 +319,12 @@ def test_a_switch_with_no_ist_is_not_a_problem(replay: OpenCapture) -> None:
 def test_an_ers_seed_is_discovered_through_the_estate(estate: BuildEstate) -> None:
     """Registration, end to end: `collect` probes with `show sys-info`, picks
     BOSS out of `PLATFORMS` from the banner, collects, and the neighbours the
-    ERS named are on the plan as 0005 nodes nobody could log in to.
+    ERS named are on the plan as 0005 nodes it could not read.
+
+    The two neighbours are an ERS's `SysCap: rB / rB`, which is a switch - a
+    router-capable bridge. netmapper read that as neither for a long time and so
+    never crawled through an ERS's neighbours at all (0036). They are dialled
+    now, and in this estate nothing answers at their names.
     """
     seed = "10.0.0.9"
     plan = Discovery(estate({seed: ERS}), options=Options(workers=1)).run(seed)
@@ -328,8 +333,12 @@ def test_an_ers_seed_is_discovered_through_the_estate(estate: BuildEstate) -> No
     assert switch.status is Status.READ
     assert switch.name == "old-acc-01"
     assert [port.name for port in switch.ports] == ["1", "2", "3", "47", "48", "49", "50"]
-    seen = {device.name for device in plan.devices.values() if device.status is Status.SEEN}
-    assert {"dvr-01", "dvr-02"} <= seen
+    unread = {
+        device.name: device.status
+        for device in plan.devices.values()
+        if device.status is not Status.READ
+    }
+    assert unread == {"dvr-01": Status.UNREACHABLE, "dvr-02": Status.UNREACHABLE}
 
 
 def test_an_ers_is_read_through_the_ers_profile_not_the_one_we_guessed(

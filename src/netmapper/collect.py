@@ -25,6 +25,7 @@ transport contract, and the implementation of it comes from the session layer
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -46,7 +47,7 @@ from .model import (
     normalize_mac,
     short_name,
 )
-from .names import DialRules
+from .names import DialRules, RoleRules
 from .platforms import PLATFORMS
 from .platforms.base import Claim, Collected, FabricMember, Platform, Runner
 from .platforms.fabric_engine import KEY as FABRIC_ENGINE
@@ -54,7 +55,43 @@ from .site import SiteRules
 
 # LLDP capabilities worth a login attempt: a bridge or a router. The strings are
 # what VOSS prints - `Br / Rt`, `Br / Br` - lower-cased and split on non-letters.
-NETWORK_CAPABILITIES = frozenset({"br", "bridge", "rt", "rtr", "router"})
+# What LLDP capability fields mean, in the two notations this estate speaks.
+# Words first (VOSS: `Br / Rt`), then single letters for anything short that is
+# not a word (BOSS: `rB / rB`, Cisco's legend: B bridge, R router, T telephone,
+# W WLAN AP, P repeater, S station, C DOCSIS, O other, H host).
+CAPABILITY_WORDS = {
+    "br": "bridge",
+    "bridge": "bridge",
+    "switch": "bridge",
+    "rt": "router",
+    "rtr": "router",
+    "router": "router",
+    "telephone": "telephone",
+    "phone": "telephone",
+    "station": "station",
+    "host": "station",
+    "wlan": "wlan",
+    "ap": "wlan",
+    "repeater": "repeater",
+    "docsis": "docsis",
+    "other": "other",
+}
+CAPABILITY_LETTERS = {
+    "b": "bridge",
+    "r": "router",
+    "t": "telephone",
+    "s": "station",
+    "h": "station",
+    "w": "wlan",
+    "p": "repeater",
+    "c": "docsis",
+    "o": "other",
+}
+# Worth a login: it routes or it bridges.
+GEAR_CAPABILITIES = frozenset({"bridge", "router"})
+# Not infrastructure, whatever else it also claims to be: on no layer (0007),
+# and `find` is what answers where they are plugged in (0022).
+ENDPOINT_CAPABILITIES = frozenset({"telephone", "station", "wlan", "docsis"})
 
 
 class DialFailed(Exception):
@@ -121,6 +158,27 @@ class Options:
     # magnitude; it changes no command and costs no extra second.
     keep_routes: bool = False
 
+    # Read the seed, then stop and say what a real run would do next. One
+    # session, no files, no second guess about where this thing goes (0036).
+    dry_run: bool = False
+    # Seconds the whole run may spend opening sessions. 0 is no limit. A wall
+    # clock, not a device count: "it will not be in your network longer than
+    # five minutes" is the sentence a change board wants (0036).
+    budget_seconds: float = 0.0
+    # Draw the phones and printers LLDP mentions as nodes of their own. Off,
+    # because an estate has thousands of them, they are on no layer (0007) and
+    # they are what `find` answers live (0022). What is kept either way is a
+    # count per port (`Port.endpoints`).
+    with_endpoints: bool = False
+    # Log in to the fabric members the roster names, as opposed to drawing them
+    # from the roster alone. Off is one login for a whole fabric's names and
+    # nicknames, which is a map of where you are for the price of one session.
+    read_fabric: bool = True
+    # Narrow the run to the site the seed turns out to be at, once it has been
+    # read. `sites` cannot say that up front: the seed is often an address, and
+    # a site comes from a name (0036).
+    seed_site_only: bool = False
+
     # Scope. Empty means everything; a device outside it is on the plan from
     # what its neighbours said and is never dialled. Hitting a limit is a
     # finding, never a silent stop (0012).
@@ -132,6 +190,40 @@ class Options:
     # that also binds the fabric: a hop limit is a guess about how far is too
     # far, and this is somebody stating which boxes are not ours to touch.
     dial_rules: DialRules = field(default_factory=DialRules)
+    # What a name says a device is (0034). Discovery reads these for one
+    # decision only: a box whose name is a switch here is network gear even if
+    # its LLDP said nothing about being one, so it is a node and not an
+    # endpoint. The plan's own classification is `cli`'s, after the run.
+    role_rules: RoleRules = field(default_factory=RoleRules)
+
+    @property
+    def reach(self) -> int:
+        """How far the LLDP crawl really goes, which is the tighter of the two.
+
+        The two hop limits are not independent and this is where that stops
+        being a surprise: `--depth 3` with the default `--expand-hops 2` reads
+        no further than `--expand-hops 2` alone (0036).
+        """
+        if self.max_hops is None:
+            return self.expand_hops
+        return min(self.expand_hops, self.max_hops)
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """A device a run would open a session to next, and why it would.
+
+    What `--dry-run` reports. The whole point is that it is produced by the
+    same code that decides who gets dialled - a preview assembled by a second
+    implementation would be a preview that lies (0036).
+    """
+
+    label: str
+    address: str
+    hops: int
+    why: str  # "a fabric member" | "LLDP calls it a bridge or a router"
+    role: str = ""  # what its name suggests, if anything (0034)
+    platform: str = ""  # what a neighbour's description suggests, if anything
 
 
 @dataclass
@@ -249,10 +341,16 @@ class Discovery:
         platforms: Sequence[Platform] = PLATFORMS,
         options: Options | None = None,
         progress: Callable[[str], None] | None = None,
+        ask: Callable[[int, Sequence[Device], float], bool] | None = None,
     ) -> None:
         self.dialler = dialler
         self.platforms = tuple(platforms)
         self.options = options or Options()
+        # Asked before every wave but the first, when there is somebody to ask:
+        # the wave number, who is in it, and how long it is expected to take.
+        # The first wave is the seed, which is the one session the person
+        # typed a command to get (0036).
+        self.ask = ask
         # Where to say what the run is doing. A sweep of an estate is minutes of
         # silence otherwise, and silence is indistinguishable from a hang (0028).
         self.progress = progress
@@ -271,6 +369,15 @@ class Discovery:
         # second login, so the counter needs a lock around it (0032).
         self._lock = threading.Lock()
         self._out_of_scope: dict[str, list[str]] = {}  # why -> device labels
+        # Wall clock, for the time budget and the estimate a wave is announced
+        # with. `monotonic`, because a run must not care what NTP does to the
+        # clock halfway through it.
+        self._began = 0.0
+        self._seconds: list[float] = []  # how long each session took, in order
+        self._done = 0  # sessions finished, for the per-device progress line
+        self._expected = 0  # sessions in flight plus finished, for the same
+        self.candidates: list[Candidate] = []  # what a dry run would do next
+        self.stopped = ""  # why the run ended early, if it did
 
     # ------------------------------------------------------------------- the run
 
@@ -282,25 +389,139 @@ class Discovery:
         )
         info.seed = info.seed or seed
 
+        self._began = time.monotonic()
         first = self.index.add(Device(id=seed, mgmt_address=seed))
         self._hops[id(first)] = 0
-        wave = self._within_budget([first])
-        number = 0
-        while wave:
-            number += 1
-            self.sessions += len(wave)
-            self._say(f"wave {number}: {len(wave)} to read, {self.sessions} session(s) used")
-            for device, collected in self._read_wave(wave):
-                self._absorb(device, collected)
-            wave = self._within_budget(self._next_wave())
+        self._waves(self._within_sessions([first]))
+
         read = sum(1 for device in self.index.devices if device.status is Status.READ)
         self._say(f"read {read} of {len(self.index.devices)} devices in {self.sessions} session(s)")
 
         devices = {device.id: device for device in self.index.devices}
         links = self._links()
         info.finished = _now()
+        info.stopped = self.stopped
         info.counts = _counts(self.index.devices, links)
-        return Plan(run=info, devices=devices, links=links, findings=self._scope_findings())
+        return Plan(run=info, devices=devices, links=links, findings=self._findings())
+
+    def _waves(self, wave: list[Device]) -> None:
+        """Read wave after wave until there is nobody left, or somebody stops it.
+
+        Three things end a run early and all three leave a plan behind: the time
+        budget, a wave somebody declined, and ctrl-c. A long sweep that threw
+        away what it had already read would be a sweep nobody dares start
+        (0036).
+        """
+        number = 0
+        while wave:
+            number += 1
+            # The seed is read first: a preview of what to dial is made of what
+            # the seed said, so there is no preview to give until it has spoken.
+            if self.options.dry_run and number > 1:
+                self._preview(wave)
+                return
+            if not self._agreed(number, wave):
+                return
+            self.sessions += len(wave)
+            self._expected = self.sessions
+            self._say(
+                f"wave {number}: {len(wave)} to read, {self.sessions} session(s) used"
+                f"{self._estimate(len(wave))}"
+            )
+            try:
+                for device, collected in self._read_wave(wave):
+                    self._absorb(device, collected)
+            except KeyboardInterrupt:
+                self._stop("it was interrupted", f"wave {number} was interrupted")
+                return
+            if self._out_of_time():
+                self._stop(
+                    f"its {_duration(self.options.budget_seconds)} time budget ran out",
+                    "the time budget ran out",
+                )
+                return
+            wave = self._within_sessions(self._next_wave())
+
+    def _preview(self, wave: Sequence[Device]) -> None:
+        """What a real run would do next, from the code that would do it (0036)."""
+        self.candidates = [
+            Candidate(
+                label=device.label,
+                address=_host_of(device),
+                hops=self._hops.get(id(device), 0),
+                why=(
+                    "a fabric member"
+                    if device.system_id in self.roster
+                    else "LLDP calls it a bridge or a router"
+                ),
+                role=_guessed_role(self.options, device),
+                platform=device.platform or _described_as(self.platforms, device),
+            )
+            for device in wave
+        ]
+        self._stop("it was a dry run", "")
+
+    def _agreed(self, number: int, wave: Sequence[Device]) -> bool:
+        """Ask before opening a wave's worth of sessions, if anybody is asking.
+
+        The hook is a callback rather than a prompt in here, because discovery
+        does no I/O: the command line owns the keyboard, and a run nobody is
+        watching - a pipe, a test - is never left waiting on one (0036).
+        """
+        if self.ask is None or number == 1:
+            return True
+        if self.ask(number, wave, self._seconds_for(len(wave))):
+            return True
+        self._stop(f"wave {number} was declined", "the run was stopped here")
+        return False
+
+    def _stop(self, why: str, note: str) -> None:
+        self.stopped = why
+        if note:
+            self._say(f"stopping: {note}")
+
+    def _out_of_time(self) -> bool:
+        budget = self.options.budget_seconds
+        return bool(budget) and (time.monotonic() - self._began) >= budget
+
+    def _seconds_for(self, sessions: int) -> float:
+        """How long `sessions` more will take, from how long the last ones did.
+
+        The seed's own session is the sample everything else is estimated from,
+        which is rough and is the honest amount of rough: it is one real session
+        to these devices, over this link, with these credentials.
+        """
+        if not self._seconds:
+            return 0.0
+        each = sum(self._seconds) / len(self._seconds)
+        workers = max(1, min(self.options.workers, sessions))
+        return (sessions / workers) * (each + self.options.pace)
+
+    def _estimate(self, sessions: int) -> str:
+        seconds = self._seconds_for(sessions)
+        return f", about {_duration(seconds)}" if seconds >= 30 else ""
+
+    def _findings(self) -> list[Finding]:
+        return [*self._stopped_findings(), *self._scope_findings()]
+
+    def _stopped_findings(self) -> list[Finding]:
+        """A plan that is not the whole picture says so on itself, not in a log."""
+        if not self.stopped or self.options.dry_run:
+            return []
+        return [
+            Finding(
+                rule="run-stopped",
+                severity="warning",
+                title=f"this plan is incomplete: {self.stopped}",
+                evidence=(
+                    f"{self.sessions} session(s) opened, "
+                    f"{sum(1 for d in self.index.devices if d.status is Status.SEEN)} "
+                    "device(s) left unread"
+                ),
+                advice="Run it again to finish, or widen the budget. Nothing here is wrong - "
+                "there is less of it than there would have been.",
+            )
+        ]
 
     def _say(self, line: str) -> None:
         if self.progress is not None:
@@ -320,9 +541,37 @@ class Discovery:
             return list(zip(wave, pool.map(self._read, wave), strict=True))
 
     def _read(self, device: Device) -> Collected | None:
-        """One session, start to finish. Never raises: a device that cannot be
-        read is a node with a reason on it (0005), not the end of the run.
+        """One session, timed, start to finish.
+
+        Never raises: a device that cannot be read is a node with a reason on it
+        (0005), not the end of the run. The timing is what the next wave's
+        estimate is made of, and what the progress line reports.
         """
+        if self._out_of_time():
+            self._note_scope("the time budget ran out before its turn", device)
+            return None
+        began = time.monotonic()
+        try:
+            return self._session(device)
+        finally:
+            self._finished(device, time.monotonic() - began)
+
+    def _finished(self, device: Device, seconds: float) -> None:
+        """One line per device, as it finishes. A silent sweep looks like a hang.
+
+        Under the lock because the pool calls this from several threads at once,
+        and two half-written lines are worse than none (0028).
+        """
+        with self._lock:
+            self._seconds.append(seconds)
+            self._done += 1
+            width = len(str(self._expected))
+            self._say(
+                f"[{self._done:>{width}}/{self._expected}] {device.label}  "
+                f"{device.status} {seconds:.1f}s"
+            )
+
+    def _session(self, device: Device) -> Collected | None:
         opened_as = self._profile_for(device)
         runner = self._dial(device, opened_as)
         if runner is None:
@@ -479,6 +728,19 @@ class Discovery:
 
     # --------------------------------------------------------------- what it gave
 
+    def _narrow_to_seed_site(self, seed: Device) -> None:
+        """`--scope site`: stay where the seed turned out to be (0036).
+
+        It cannot be a flag value because a site comes from a name and the seed
+        is usually an address: nobody knows which site this is until the box has
+        said what it is called.
+        """
+        if not self.options.seed_site_only or self.options.sites:
+            return
+        site = self.options.site_rules.resolve(seed)
+        self.options.sites = (site,)
+        self._say(f"the seed is at {site}; this run stays there")
+
     def _absorb(self, device: Device, collected: Collected | None) -> None:
         """Fold one session's result into the run, in the order sessions finished.
 
@@ -489,6 +751,8 @@ class Discovery:
         if device.system_id and device.id != device.system_id:
             device.id = device.system_id
         self.index.add(device)
+        if self._hops.get(id(device)) == 0:
+            self._narrow_to_seed_site(device)
         if collected is None:
             return
 
@@ -505,6 +769,12 @@ class Discovery:
 
         It is named, nicknamed and placed in its area before anything is dialled -
         which is the point of reading the LSDB at all (0006).
+
+        What it does **not** get is a hop count. The roster names every member
+        of the fabric from one login, and says nothing whatever about how far
+        away any of them is: calling them all one hop out is what made
+        `--depth 1` read two hundred switches (0037). Distance comes from an
+        adjacency or an LLDP neighbour, or it stays unknown.
         """
         known = self.index.by_system_id(member.system_id)
         if known is None:
@@ -517,7 +787,7 @@ class Discovery:
                     area=member.area,
                 )
             )
-        self._place(known, reported_by)
+        self._found_by.setdefault(id(known), reported_by)
         if known.status is Status.SEEN:
             known.name = known.name or member.host_name
             known.nickname = known.nickname or member.nickname
@@ -539,8 +809,18 @@ class Discovery:
         guess).
         """
         if claim.source is not Source.LLDP:
+            # An adjacency makes no node - the roster already named every
+            # member (0006) - but it is the strongest statement there is that
+            # two boxes are cabled together, so it settles distance (0037).
+            if claim.source is Source.ISIS:
+                adjacent = self.index.resolve(claim)
+                if adjacent is not None:
+                    self._place(adjacent, reported_by)
             return
         known = self.index.resolve(claim)
+        if known is None and not self._is_gear(claim):
+            self._count_endpoint(claim, reported_by)
+            return
         if known is None:
             known = self.index.add(
                 Device(
@@ -570,6 +850,32 @@ class Discovery:
             )
             self.index.add(known)  # it may have gained an address or a MAC
 
+    def _is_gear(self, claim: Claim) -> bool:
+        """Is what this claim describes network gear, or is it somebody's phone?
+
+        A node unless LLDP positively says otherwise: a phone, a station, an
+        access point. Silence is not an endpoint - half the switches in an
+        estate send no capabilities at all, and a map that drops them is worse
+        than a map with a few printers on it (0005). What is dropped becomes a
+        count on the port it was seen on (0007, 0022, 0036).
+        """
+        if self.options.with_endpoints or not _is_endpoint(claim.remote_capabilities):
+            return True
+        # It called itself a phone, a station or an access point. The one thing
+        # that overrules that is the operator's own naming standard (0034).
+        return bool(self.options.role_rules.guess(claim.remote_name))
+
+    def _count_endpoint(self, claim: Claim, reported_by: Device) -> None:
+        """One more thing on that port, and nothing about what it is.
+
+        A count is the whole of what the snapshot keeps: an estate has thousands
+        of these, they are on no layer (0007), and what is plugged in where is
+        `netmapper find`'s to answer live off the switch (0022, 0036).
+        """
+        port = reported_by.port(claim.local_port)
+        if port is not None:
+            port.endpoints += 1
+
     def _next_wave(self) -> list[Device]:
         """Who to dial next: fabric members, and LLDP neighbours that are gear.
 
@@ -581,8 +887,8 @@ class Discovery:
             if device.status is Status.SEEN and self._worth_dialling(device) and _host_of(device)
         ]
 
-    def _within_budget(self, wave: list[Device]) -> list[Device]:
-        """Trim a wave to the session budget, leaving the rest of it `SEEN`."""
+    def _within_sessions(self, wave: list[Device]) -> list[Device]:
+        """Trim a wave to the session cap, leaving the rest of it `SEEN`."""
         room = max(0, self.options.max_sessions - self.sessions)
         for device in wave[room:]:
             self._note_scope("the session limit was reached", device)
@@ -591,8 +897,9 @@ class Discovery:
     def _worth_dialling(self, device: Device) -> bool:
         """Is this device ours to read, and is it inside the scope we were given?
 
-        A fabric member is ours by definition (0006). Anything else needs LLDP to
-        have called it a bridge or a router, and expansion to be on.
+        A fabric member is ours by definition (0006), subject to `--depth` like
+        everything else (0037). Anything else needs LLDP to have called it a
+        bridge or a router, and expansion to be on.
         """
         if not (device.system_id in self.roster or (self.options.expand and self._gear(device))):
             return False
@@ -604,13 +911,11 @@ class Discovery:
     def _in_scope(self, device: Device) -> bool:
         """The scope gates, cheapest and most certain first.
 
-        A fabric member is exempt from the hop limits on purpose: the roster
-        names every one of them from one login, so reading the fabric is
-        bounded whatever its diameter, and a hop limit meant to stop a crawl
-        should not quietly cut the thing the tool is for (0006, 0028). It is
-        **not** exempt from the name gates - those are somebody writing down
-        which boxes are not ours to touch, and the fabric is no exception to
-        that (0034).
+        A fabric member is exempt from `--expand-hops`, which bounds the LLDP
+        crawl: the roster names every member from one login, so reading the
+        fabric is bounded whatever its diameter (0006, 0028). It is exempt from
+        nothing else - not `--depth` (0037), and not the name gates, which are
+        somebody writing down which boxes are not ours to touch (0034).
         """
         options = self.options
         hops = self._hops.get(id(device))
@@ -643,21 +948,45 @@ class Discovery:
         )
 
     def _hop_gate(self, device: Device, hops: int | None) -> str:
-        """How far out this device is, against the two limits that bound a run."""
+        """How far out this device is, against the limits that bound a run.
+
+        `--depth` counts cabling from the seed and binds everything, the fabric
+        included. A fabric member stays exempt from `--expand-hops`, which is
+        about how far to crawl on LLDP and not about the fabric at all - that
+        is what 0006 meant and all it meant (0037).
+        """
         options = self.options
-        if options.max_hops is not None and (hops is None or hops > options.max_hops):
+        if hops is None:
+            return self._unplaced_gate(device)
+        if options.max_hops is not None and hops > options.max_hops:
             return f"it is more than {options.max_hops} hop(s) out"
         if device.system_id in self.roster:
             return ""
-        reach = options.expand_hops
-        if options.max_hops is not None:
-            reach = min(reach, options.max_hops)
-        if hops is None or hops > reach:
-            return f"it is {reach} hop(s) past the seed, outside the fabric"
+        if hops > options.reach:
+            return f"it is {options.reach} hop(s) past the seed, outside the fabric"
         if options.fabric_engine_only and not self._looks_fabric_engine(device):
             return (
                 "LLDP does not call it a Fabric Engine switch, and this run "
                 "reads Fabric Engine only"
+            )
+        return ""
+
+    def _unplaced_gate(self, device: Device) -> str:
+        """Nothing read has stood next to this device, so nobody knows how far.
+
+        Only the IS-IS roster names these, and reading them is the fabric's own
+        decision to make: with no `--depth` the whole fabric is the point of the
+        tool (0006), and with one, "I do not know how far" is further than the
+        operator asked for (0037).
+        """
+        if device.system_id not in self.roster:
+            return "nothing said how far out it is"
+        if not self.options.read_fabric:
+            return "this run reads the fabric's roster without logging in to it"
+        if self.options.max_hops is not None:
+            return (
+                f"the roster names it, but nothing within {self.options.max_hops} "
+                "hop(s) of the seed is next to it"
             )
         return ""
 
@@ -825,9 +1154,71 @@ def _claim_id(claim: Claim) -> str:
     )
 
 
+def _duration(seconds: float) -> str:
+    """`90` -> `1m 30s`. For a bound a person is about to agree to."""
+    whole = round(seconds)
+    if whole < 60:
+        return f"{whole}s"
+    minutes, rest = divmod(whole, 60)
+    return f"{minutes}m" if not rest else f"{minutes}m {rest}s"
+
+
+def _guessed_role(options: Options, device: Device) -> str:
+    """What this device's name says it is, for the dry run's report (0034)."""
+    guessed = options.role_rules.guess(device.name or device.mgmt_address)
+    return str(guessed[0]) if guessed else ""
+
+
+def _described_as(platforms: Sequence[Platform], device: Device) -> str:
+    """Which family a neighbour's LLDP description sounds like, if any (0032)."""
+    if not device.description:
+        return ""
+    return next(
+        (platform.key for platform in platforms if platform.identifies(device.description)), ""
+    )
+
+
+def _capabilities(text: str) -> frozenset[str]:
+    """What a device said it is, out of the two notations this estate uses.
+
+    VOSS writes words: `Br / Rt`, supported on the left of the slash, enabled on
+    the right. BOSS writes IEEE flag letters: `rB / rB` is router-capable and
+    bridging, which is a switch - and which the old word match read as neither,
+    so netmapper never crawled through an ERS's neighbours (0036 fixed this).
+    Case is not load-bearing here: supported or enabled, it is a bridge.
+    """
+    said: set[str] = set()
+    for token in re.split(r"[^a-zA-Z]+", text.lower()):
+        if not token:
+            continue
+        if token in CAPABILITY_WORDS:
+            said.add(CAPABILITY_WORDS[token])
+        elif len(token) <= 3:  # a flag field: one letter per capability
+            said.update(
+                CAPABILITY_LETTERS[letter] for letter in token if letter in CAPABILITY_LETTERS
+            )
+    return frozenset(said)
+
+
 def _is_network_gear(capabilities: str) -> bool:
-    words = {word for word in capabilities.lower().replace("/", " ").split() if word}
-    return bool(words & NETWORK_CAPABILITIES)
+    """Is this worth a login? Bridge or router, and nothing that says otherwise.
+
+    A phone with a built-in switch port reports bridge **and** telephone, and it
+    is a phone. Saying so costs one login per phone in an estate that has
+    thousands of them, which is what 0007 is about.
+    """
+    said = _capabilities(capabilities)
+    return bool(said & GEAR_CAPABILITIES) and not (said & ENDPOINT_CAPABILITIES)
+
+
+def _is_endpoint(capabilities: str) -> bool:
+    """Did it call itself a phone, a station or an access point?
+
+    An empty answer is not a yes. LLDP capabilities are optional and plenty of
+    switches send none: "no idea" keeps its node, because throwing away a
+    device nobody can describe is how a map loses a switch (0005).
+    """
+    return bool(_capabilities(capabilities) & ENDPOINT_CAPABILITIES)
 
 
 def _host_of(device: Device) -> str:

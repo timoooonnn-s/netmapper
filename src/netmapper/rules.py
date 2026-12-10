@@ -130,9 +130,19 @@ def unread_devices(plan: Plan) -> Iterator[Finding]:
 
 
 def one_sided_links(plan: Plan) -> Iterator[Finding]:
-    """One end sees a neighbour the other does not. LLDP off, or a one-way fault."""
+    """One end sees a neighbour the other does not. LLDP off, or a one-way fault.
+
+    Both ends have to have been read for that to mean anything. Every run has a
+    border, and every device at that border reports neighbours that netmapper
+    never logged in to: of course they did not report back - nobody asked them.
+    Calling that a fault put a finding on the plan for every device at the edge
+    of the scope, which on a bounded run is most of the findings and none of the
+    problems (0038).
+    """
     for link in plan.links:
         if not link.one_sided or Source.LLDP not in link.sources:
+            continue
+        if not all(_was_read(plan, end) for end in link.ends()):
             continue
         reporter = link.reported_by[0] if link.reported_by else ""
         other = link.other_end(reporter) if reporter else link.b
@@ -144,6 +154,11 @@ def one_sided_links(plan: Plan) -> Iterator[Finding]:
             evidence=f"{link.port_on(reporter) or '?'} -> {_label(plan, other)}, LLDP one way",
             advice="Either the far end does not run LLDP, or it is not transmitting on that port.",
         )
+
+
+def _was_read(plan: Plan, device_id: str) -> bool:
+    device = plan.device(device_id)
+    return device is not None and device.status is Status.READ
 
 
 def isolated_segments(plan: Plan) -> Iterator[Finding]:

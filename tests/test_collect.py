@@ -14,6 +14,7 @@ from collections.abc import Callable
 import pytest
 from conftest import Estate
 
+from netmapper import collect
 from netmapper.collect import Discovery, Options, _is_network_gear
 from netmapper.commands import Defaults
 from netmapper.model import Device, Link, Plan, Source, Status
@@ -424,3 +425,75 @@ def test_a_service_says_when_nothing_is_attached_to_it_here(lab: Estate) -> None
     assert not fan.attached
     assert fan.ports == ()
     assert fan.mlts == ()
+
+
+# ------------------------------------------------------- what a run will not do
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "gear", "endpoint"),
+    [
+        ("Br / Br", True, False),  # VOSS writes words
+        ("Br / Rt", True, False),
+        ("rB / rB", True, False),  # BOSS writes IEEE flag letters: a switch
+        ("", False, False),  # no idea, which is not a reason to drop a node
+        ("S", False, True),  # a station
+        ("B,T", False, True),  # a phone with a switch port in it is a phone
+        ("W", False, True),  # an access point
+        ("Telephone", False, True),
+    ],
+)
+def test_lldp_capabilities_are_read_in_both_notations(
+    capabilities: str, gear: bool, endpoint: bool
+) -> None:
+    """`rB / rB` is a router-capable bridge, and netmapper used to read it as
+    neither - so an ERS's neighbours were never crawled through (0036).
+    """
+    assert collect._is_network_gear(capabilities) is gear
+    assert collect._is_endpoint(capabilities) is endpoint
+
+
+def test_a_phone_is_a_count_on_a_port_not_a_node(estate: BuildEstate) -> None:
+    """An estate has thousands of them, they are on no layer (0007) and what is
+    plugged in where is `find`'s question, asked live (0022, 0036).
+    """
+    plan = Discovery(estate(dict(LAB)), options=Options(workers=1)).run(SEED)
+    assert not [
+        device for device in plan.devices.values() if "phone" in (device.description or "").lower()
+    ]
+
+
+def test_the_roster_does_not_say_how_far_away_a_member_is(estate: BuildEstate) -> None:
+    """`--depth 1` used to read a two-hundred-switch fabric, because the roster
+    named every member in one go and they were all filed as one hop out. A
+    roster states membership; distance comes from an adjacency (0037).
+    """
+    deep = Discovery(estate(dict(LAB)), options=Options(workers=1)).run(SEED)
+    shallow = Discovery(estate(dict(LAB)), options=Options(workers=1, max_hops=1)).run(SEED)
+    assert len(shallow.devices) == len(deep.devices)  # every member is still named
+    read = sum(1 for d in shallow.devices.values() if d.status is Status.READ)
+    assert read <= sum(1 for d in deep.devices.values() if d.status is Status.READ)
+
+
+def test_a_declined_wave_keeps_what_was_read(estate: BuildEstate) -> None:
+    """Saying no stops the run and leaves a plan behind, with a finding on it
+    saying there is less of it than there would have been (0036).
+    """
+    plan = Discovery(
+        estate(dict(LAB)),
+        options=Options(workers=1),
+        ask=lambda number, wave, seconds: False,
+    ).run(SEED)
+    assert "declined" in plan.run.stopped
+    assert not plan.run.complete
+    assert [f for f in plan.findings if f.rule == "run-stopped"]
+    assert sum(1 for d in plan.devices.values() if d.status is Status.READ) == 1
+
+
+def test_a_dry_run_reports_instead_of_dialling(estate: BuildEstate) -> None:
+    discovery = Discovery(estate(dict(LAB)), options=Options(workers=1, dry_run=True))
+    plan = discovery.run(SEED)
+    assert discovery.sessions == 1
+    assert discovery.candidates
+    assert all(candidate.why for candidate in discovery.candidates)
+    assert sum(1 for d in plan.devices.values() if d.status is Status.READ) == 1

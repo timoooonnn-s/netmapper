@@ -26,6 +26,7 @@ and the SVG are the same picture.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import ceil, sqrt
 
 from .model import Device, Link, Role, Status
 from .site import Group, Placement
@@ -135,6 +136,19 @@ def _order_key(device: Device) -> tuple[str, str]:
     return (pair, device.label.lower())
 
 
+def _wrap_at(count: int) -> int:
+    """How many boxes per row for a tier of `count` of them.
+
+    Six is right for the handful of cores in a site. An access tier with two
+    hundred switches in it wrapped at six is a column thirty rows deep, which
+    is a page nobody can read and a canvas nothing fits on, so a big tier wraps
+    towards a rectangle instead (0038).
+    """
+    if count <= TIER_WRAP:
+        return TIER_WRAP
+    return max(TIER_WRAP, ceil(sqrt(count * TARGET_ASPECT)))
+
+
 def _tiers(devices: list[Device]) -> list[list[Device]]:
     """The group's devices as drawn rows, top to bottom.
 
@@ -155,7 +169,7 @@ def _tiers(devices: list[Device]) -> list[list[Device]]:
 
 
 def _wrap(tier: list[Device]) -> list[list[Device]]:
-    """One tier as rows of at most `TIER_WRAP`, without splitting a vIST pair.
+    """One tier as rows, wrapped to a readable rectangle, keeping vIST pairs whole.
 
     The pair is the one adjacency the order exists to produce (`_order_key`), so
     a row break that lands between two partners is moved by one box rather than
@@ -163,8 +177,9 @@ def _wrap(tier: list[Device]) -> list[list[Device]]:
     """
     rows: list[list[Device]] = []
     rest = tier
+    width = _wrap_at(len(tier))
     while rest:
-        take = min(TIER_WRAP, len(rest))
+        take = min(width, len(rest))
         if 1 < take < len(rest) and _pairing(rest[take - 1]) == _pairing(rest[take]):
             take -= 1
         rows.append(rest[:take])
@@ -299,8 +314,33 @@ def link_ends(
             if start is None or end is None:  # pragma: no cover - drawable() filtered
                 continue
             offset = (index - (len(parallel) - 1) / 2) * LINK_SPACING
-            placed[id(link)] = _offset(start, end, offset)
+            start, end = _offset(start, end, offset)
+            placed[id(link)] = (
+                _edge(geometry.boxes[link.a], start, end),
+                _edge(geometry.boxes[link.b], end, start),
+            )
     return placed
+
+
+def _edge(
+    box: Box, inside: tuple[float, float], towards: tuple[float, float]
+) -> tuple[float, float]:
+    """Move a line's end from a box's middle out to the box's border.
+
+    Boxes are painted over the links, so a line drawn centre to centre and
+    passing behind three other boxes on its way looks like three lines that
+    start nowhere. Ending at the border means every line visibly leaves a box
+    and arrives at one, which is the difference between a diagram and a scribble
+    on a page with six hundred links on it (0038).
+    """
+    dx, dy = towards[0] - inside[0], towards[1] - inside[1]
+    if not dx and not dy:  # pragma: no cover - two boxes cannot share a centre
+        return inside
+    half_width, half_height = box.width / 2, box.height / 2
+    # How far along the segment the border is, on whichever axis it crosses first.
+    steps = [abs(half_width / dx) if dx else None, abs(half_height / dy) if dy else None]
+    step = min(value for value in steps if value is not None)
+    return (inside[0] + dx * min(step, 1.0), inside[1] + dy * min(step, 1.0))
 
 
 def _offset(

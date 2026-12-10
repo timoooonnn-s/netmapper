@@ -156,7 +156,8 @@ def _side_panel(plan: Plan) -> list[str]:
         '<aside id="side">',
         '<section id="detail"><p class="hint">Click a device for its detail. '
         "Double-click one to keep just it and its neighbours - shift and "
-        "double-click to add another, escape to show everything again. "
+        "double-click to add another. Escape, or a double-click on the background, "
+        "shows everything again. "
         "Drag a device to move it; that is not saved anywhere, by design. "
         "Drag the background to move about the plan; ctrl and the wheel, or the "
         "buttons above, to zoom - or type a percentage into the box.</p></section>",
@@ -598,6 +599,15 @@ function focusOn(id, add) {
 }
 
 clearFocus.addEventListener('click', function () { focusOn(null); });
+
+/* Double-click anywhere that is not a device to come back out of a focused
+   view. The button and Escape both still work; this is the one you reach for
+   without being told, because double-click is what got you in. It cannot
+   collide with focusing a device - that listener is on the device and this one
+   checks it was not the target - and panning is a drag, not a double-click. */
+document.getElementById('canvas').addEventListener('dblclick', function (event) {
+  if (!event.target.closest('g.device')) { focusOn(null); }
+});
 
 /* click or keyboard for detail */
 nodes.forEach(function (node) {

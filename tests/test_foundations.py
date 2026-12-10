@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from netmapper import layout, oui
+from netmapper import layout, oui, site
 from netmapper.config import ConfigError, credentials, load
 from netmapper.graph import Graph
 from netmapper.layout import arrange
@@ -551,3 +551,37 @@ def test_a_link_ends_at_the_border_of_its_box_not_in_the_middle() -> None:
     box = layout.Box(device_id="a", x=0, y=0, width=100, height=50)
     assert layout._edge(box, (50, 25), (500, 25)) == (100, 25)
     assert layout._edge(box, (50, 25), (50, 500)) == (50, 50)
+
+
+def test_a_bundle_of_eight_still_leaves_every_box_it_names() -> None:
+    """An MLT of eight is eight lines, and all sixteen ends land on their box.
+
+    The fan used to slide the whole segment sideways and then ask `_edge` where
+    it crossed the border - but `_edge` measures from a box's centre, and an
+    offset start is not the centre, so the answer was wrong by the whole
+    offset. With 2-member bundles nothing shows. With 8-member MLTs the fan is
+    wider than a box is tall, and half of a real plan's line ends floated in
+    open space near a device rather than touching it: 3888 of 7834 on a
+    490-device estate, up to 50px adrift (0042).
+
+    This is the shape of that estate's worst case - a wide bundle between two
+    boxes side by side, where the fan spreads across the short edge.
+    """
+    devices = {
+        "a": Device(id="a", name="a", status=Status.READ),
+        "b": Device(id="b", name="b", status=Status.READ),
+    }
+    bundle = [Link(a="a", b="b", a_port=f"1/{n}", b_port=f"1/{n}", tags=("mlt",)) for n in range(8)]
+    placement = site.place(devices, site.SiteRules())
+    geometry = layout.arrange(devices, placement)
+
+    placed = layout.link_ends(geometry, bundle)
+    assert len(placed) == 8
+    for link in bundle:
+        for point, device_id in zip(placed[id(link)], (link.a, link.b), strict=True):
+            box = geometry.boxes[device_id]
+            assert box.x - 0.5 <= point[0] <= box.x + box.width + 0.5, (device_id, point)
+            assert box.y - 0.5 <= point[1] <= box.y + box.height + 0.5, (device_id, point)
+    # And they are still eight distinct lines, not eight copies of one.
+    starts = {placed[id(link)][0] for link in bundle}
+    assert len(starts) == 8

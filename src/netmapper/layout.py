@@ -291,6 +291,7 @@ def arrange(devices: dict[str, Device], placement: Placement) -> Geometry:
 # three labels fighting over it - which is exactly the thing (a bundle) that a
 # physical plan has to show clearly.
 LINK_SPACING = 15.0
+Point = tuple[float, float]
 
 
 def link_ends(
@@ -298,10 +299,19 @@ def link_ends(
 ) -> dict[int, tuple[tuple[float, float], tuple[float, float]]]:
     """Where each link is drawn, keyed by `id(link)`, parallel ones fanned out.
 
-    Both ends of a link move by the same perpendicular offset, so the lines stay
-    parallel - the way a cable bundle is drawn by hand - rather than converging
-    on one point at each box. All three renderers use this, so the fan is the
-    same fan in the HTML, the SVG and the drawio.
+    A bundle is drawn as a bundle: an MLT of eight is eight lines, spread along
+    the border of each box it leaves, the way a cable bundle is drawn by hand
+    rather than as eight lines converging on one point. All three renderers use
+    this, so the fan is the same fan in the HTML, the SVG and the drawio.
+
+    The spread happens **after** the border is found and is clamped to the box.
+    It used to happen before, by sliding the whole segment sideways and then
+    asking `_edge` where it crossed - but `_edge` measures from a box's centre,
+    and an offset start is not the centre, so the answer was wrong by the whole
+    offset. On a plan with 2-member bundles that is invisible. On a real one
+    with 8-member MLTs the fan is wider than a box is tall, and most of the
+    lines end in open space near a device rather than on it: 6196 of 7834 ends
+    on a 490-device plan (0042).
     """
     grouped: dict[frozenset[str], list[Link]] = {}
     for link in geometry.drawable(links):
@@ -313,13 +323,45 @@ def link_ends(
             start, end = geometry.centre_of(link.a), geometry.centre_of(link.b)
             if start is None or end is None:  # pragma: no cover - drawable() filtered
                 continue
-            offset = (index - (len(parallel) - 1) / 2) * LINK_SPACING
-            start, end = _offset(start, end, offset)
+            box_a, box_b = geometry.boxes[link.a], geometry.boxes[link.b]
+            step = _fan_step(len(parallel), box_a, box_b, start, end)
+            offset = (index - (len(parallel) - 1) / 2) * step
             placed[id(link)] = (
-                _edge(geometry.boxes[link.a], start, end),
-                _edge(geometry.boxes[link.b], end, start),
+                _spread(box_a, _edge(box_a, start, end), start, end, offset),
+                _spread(box_b, _edge(box_b, end, start), end, start, offset),
             )
     return placed
+
+
+def _fan_step(count: int, box_a: Box, box_b: Box, start: Point, end: Point) -> float:
+    """How far apart to draw the lines of one bundle, so the fan fits the box.
+
+    `LINK_SPACING` where there is room, less where there is not. The limit is
+    the smaller box's extent across the link: a bundle spread wider than that
+    has lines leaving from beside a device instead of from it.
+    """
+    if count < 2:
+        return 0.0
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    # Across a mostly-horizontal link the room is the box's height, and the
+    # other way round. Four fifths of it, so a fan never reaches the corners.
+    across = (
+        min(box_a.height, box_b.height) if abs(dx) >= abs(dy) else min(box_a.width, box_b.width)
+    )
+    return min(LINK_SPACING, across * 0.8 / (count - 1))
+
+
+def _spread(box: Box, at: Point, inside: Point, towards: Point, offset: float) -> Point:
+    """Slide one end along the box's border, and keep it on the box."""
+    if not offset:
+        return at
+    dx, dy = towards[0] - inside[0], towards[1] - inside[1]
+    length = (dx * dx + dy * dy) ** 0.5 or 1.0
+    moved = (at[0] - dy / length * offset, at[1] + dx / length * offset)
+    return (
+        min(max(moved[0], box.x), box.x + box.width),
+        min(max(moved[1], box.y), box.y + box.height),
+    )
 
 
 def _edge(
@@ -341,18 +383,3 @@ def _edge(
     steps = [abs(half_width / dx) if dx else None, abs(half_height / dy) if dy else None]
     step = min(value for value in steps if value is not None)
     return (inside[0] + dx * min(step, 1.0), inside[1] + dy * min(step, 1.0))
-
-
-def _offset(
-    start: tuple[float, float], end: tuple[float, float], distance: float
-) -> tuple[tuple[float, float], tuple[float, float]]:
-    """The same segment, moved sideways by `distance`."""
-    if not distance:
-        return (start, end)
-    dx, dy = end[0] - start[0], end[1] - start[1]
-    length = (dx * dx + dy * dy) ** 0.5 or 1.0
-    shift = (-dy / length * distance, dx / length * distance)
-    return (
-        (start[0] + shift[0], start[1] + shift[1]),
-        (end[0] + shift[0], end[1] + shift[1]),
-    )

@@ -10,3 +10,4 @@ plans/
 dist/
 .DS_Store
 .coverage
+.scratch/

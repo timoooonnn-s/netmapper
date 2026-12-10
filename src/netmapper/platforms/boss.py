@@ -40,13 +40,12 @@ said and `collect` turns claims into links once every device has been read.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
-from typing import Any, TypeVar
 
 import fabric_weft as weft
 
+from ..commands import Catalogue, Defaults
 from ..model import Bundle, Device, Port, Role, Source, Status, normalize_mac
-from .base import Claim, Collected, Runner, collect_steps
+from .base import Claim, Collected, Runner, collect_steps, records, uptime_word
 
 KEY = "boss"
 VENDOR = "Extreme Networks"
@@ -60,18 +59,26 @@ the three, so this is the one field here that is knowledge rather than output.""
 # Switch' is what a Juniper EX calls itself in its own LLDP description.
 BANNER_WORDS = ("ethernet routing switch",)
 
-IDENTITY_STEPS: tuple[tuple[str, str], ...] = (("sys_info", "show sys-info"),)
-PORT_STEPS: tuple[tuple[str, str], ...] = (
-    ("interfaces", "show interfaces"),
-    ("mlt", "show mlt"),
+# The five commands, as netmapper ships them. The labels are the contract - each
+# feeds a particular fabric-weft parser - and the text is a default that
+# `commands.toml` may override per release (0035), which matters more here than
+# anywhere else: this family spans a decade of firmware and the ERS in the next
+# cabinet may not take the same words.
+DEFAULTS = Defaults(
+    probe="show sys-info",
+    groups={
+        "identity": (("sys_info", "show sys-info"),),
+        "ports": (
+            ("interfaces", "show interfaces"),
+            ("mlt", "show mlt"),
+        ),
+        "neighbours": (("lldp", "show lldp neighbor"),),
+        "pair": (("ist", "show ist"),),
+    },
 )
-NEIGHBOUR_STEPS: tuple[tuple[str, str], ...] = (("lldp", "show lldp neighbor"),)
-PAIR_STEPS: tuple[tuple[str, str], ...] = (("ist", "show ist"),)
+AFTER_IDENTITY = ("ports", "neighbours", "pair")
 
 DIGITS = re.compile(r"(\d+)")
-
-RecordT = TypeVar("RecordT")
-Parse = Callable[..., "weft.ParseResult[RecordT]"]
 
 
 def port_key(name: str) -> tuple[object, ...]:
@@ -84,9 +91,16 @@ class Boss:
 
     key = KEY
     netmiko_device_type = "extreme_ers"
-    # The same command Fabric Engine probes with: an ERS answers it too, and
-    # names itself an "Ethernet Routing Switch" in the reply.
-    probe = "show sys-info"
+    defaults = DEFAULTS
+
+    def __init__(self, commands: Catalogue | None = None) -> None:
+        self.commands = commands or Catalogue()
+        # The same command Fabric Engine probes with: an ERS answers it too, and
+        # names itself an "Ethernet Routing Switch" in the reply.
+        self.probe = self.commands.probe(KEY, DEFAULTS)
+
+    def _steps(self, *groups: str, release: str = "") -> tuple[tuple[str, str], ...]:
+        return self.commands.steps(KEY, DEFAULTS, *groups, release=release)
 
     def identifies(self, banner: str) -> bool:
         lowered = banner.lower()
@@ -101,16 +115,19 @@ class Boss:
         `keep_routes` asks for every prefix, and no route is read. Both are
         accepted and ignored, so the caller needs no special case (`base`).
         """
-        output = collect_steps(
-            runner, device, (*IDENTITY_STEPS, *PORT_STEPS, *NEIGHBOUR_STEPS, *PAIR_STEPS)
-        )
-
         device.platform = KEY
         device.vendor = VENDOR
         device.status = Status.READ
         device.role = Role.ACCESS  # outside the fabric; nothing here says otherwise
 
+        # Identity on its own, first: the release it answers with is what picks
+        # the commands for everything after it (0035).
+        output = collect_steps(runner, device, self._steps("identity"))
         self._identity(device, output)
+        output |= collect_steps(
+            runner, device, self._steps(*AFTER_IDENTITY, release=device.release)
+        )
+
         device.ports = self._ports(device, output)
         device.bundles = self._bundles(device, output)
 
@@ -126,12 +143,12 @@ class Boss:
         to a new management address looks like a new node, and a fabric member
         does not (`model.Device`).
         """
-        for info in _records(device, output, "sys_info", weft.parse_ers_sys_info):
+        for info in records(device, output, "sys_info", weft.parse_ers_sys_info):
             device.name = device.name or info.sys_name
             device.description = info.description
             device.model = info.model
             device.release = info.release or ""
-            device.uptime = _uptime(info.uptime)
+            device.uptime = uptime_word(info.uptime)
 
     # --------------------------------------------------------------------- ports
 
@@ -144,7 +161,7 @@ class Boss:
         for exactly that and has no real capture of it either).
         """
         ports: dict[str, Port] = {}
-        for interface in _records(device, output, "interfaces", weft.parse_ers_interfaces):
+        for interface in records(device, output, "interfaces", weft.parse_ers_interfaces):
             ports[interface.port] = Port(
                 name=interface.port,
                 admin_up=interface.admin_up,
@@ -153,7 +170,7 @@ class Boss:
                 mlt_id=interface.trunk_id,
             )
         # A member of a bundle whose port row was not read still belongs to it.
-        for mlt in _records(device, output, "mlt", weft.parse_ers_mlts):
+        for mlt in records(device, output, "mlt", weft.parse_ers_mlts):
             for member in mlt.members:
                 ports.setdefault(member, Port(name=member)).mlt_id = mlt.mlt_id
         return [ports[name] for name in sorted(ports, key=port_key)]
@@ -175,7 +192,7 @@ class Boss:
                 lacp_up=None,
             )
             for mlt in sorted(
-                _records(device, output, "mlt", weft.parse_ers_mlts), key=lambda m: m.mlt_id
+                records(device, output, "mlt", weft.parse_ers_mlts), key=lambda m: m.mlt_id
             )
         ]
 
@@ -205,7 +222,7 @@ class Boss:
                 speed_mbps=_speed_of(device, neighbour.local_port),
                 bundle_id=_bundle_of(device, neighbour.local_port),
             )
-            for neighbour in _records(device, output, "lldp", weft.parse_ers_lldp_neighbors)
+            for neighbour in records(device, output, "lldp", weft.parse_ers_lldp_neighbors)
         ]
 
     def _ist_claims(self, device: Device, output: dict[str, str]) -> list[Claim]:
@@ -219,37 +236,12 @@ class Boss:
         """
         return [
             Claim(source=Source.VIST, remote_address=ist.peer_ip or "", tags=("vist",))
-            for ist in _records(device, output, "ist", weft.parse_ers_ist)
+            for ist in records(device, output, "ist", weft.parse_ers_ist)
             if ist.peer_ip and ist.enabled is not False
         ]
 
 
 # ----------------------------------------------------------------------- helpers
-
-
-def _records(
-    device: Device, output: dict[str, str], label: str, parse: Parse[RecordT]
-) -> tuple[RecordT, ...]:
-    """Parse one step's output, noting on the device anything unreadable in it."""
-    text = output.get(label)
-    if text is None:  # the command itself failed; collect_steps already said so
-        return ()
-    result = parse(text)
-    _note_skipped(device, result)
-    return result.records
-
-
-def _note_skipped(device: Device, result: weft.ParseResult[Any]) -> None:
-    """Record lines the parser could not read - but not an absent table.
-
-    A switch with no IST prints nothing for it, and a parser that found no table
-    reports a skipped line with no text. On an access switch that is the honest
-    answer and not a problem, so it does not go on the plan (the same rule, and
-    the same reasoning, as `fabric_engine._note_skipped`).
-    """
-    for skipped in result.skipped:
-        if skipped.line.strip():
-            device.problems.append(f"{result.command}: {skipped.reason}: {skipped.line.strip()}")
 
 
 def _speed_of(device: Device, port: str | None) -> int | None:
@@ -261,16 +253,6 @@ def _bundle_of(device: Device, port: str | None) -> int | None:
     """The MLT a port is in, so an LLDP link carries its bundle like an MLT claim."""
     found = device.port(port) if port else None
     return found.mlt_id if found else None
-
-
-def _uptime(uptime: Any) -> str:
-    """A timedelta to the short word the inventory layer prints."""
-    seconds = int(getattr(uptime, "total_seconds", lambda: 0)())
-    if seconds <= 0:
-        return ""
-    days, rest = divmod(seconds, 86400)
-    hours, minutes = divmod(rest // 60, 60)
-    return f"{days}d {hours:02d}h{minutes:02d}" if days else f"{hours:02d}h{minutes:02d}"
 
 
 PLATFORM = Boss()

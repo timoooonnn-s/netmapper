@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from enum import StrEnum
 from typing import Any, Self
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 
 class Source(StrEnum):
@@ -38,6 +38,7 @@ class Source(StrEnum):
     ARP = "arp"  # an address seen on a port
     FDB = "fdb"  # a MAC seen on a port
     PING = "ping"  # it answered ICMP and nothing else
+    NAME = "name"  # its host name matches a pattern in netmapper.toml - a convention
 
     @property
     def confidence(self) -> float:
@@ -58,6 +59,9 @@ _CONFIDENCE = {
     Source.ARP: 0.4,
     Source.FDB: 0.4,
     Source.PING: 0.1,
+    # Last on purpose, and below "it answered a ping": a naming convention is
+    # the only source in this list that nothing on the network produced.
+    Source.NAME: 0.05,
 }
 
 
@@ -78,10 +82,21 @@ class Role(StrEnum):
     BCB = "bcb"  # SPB backbone core: fabric member, transit only
     ACCESS = "access"  # a switch outside the fabric
     ROUTER = "router"
+    FIREWALL = "firewall"
+    LOADBALANCER = "loadbalancer"
     UNKNOWN = "unknown"
 
 
 MAC_HEX = re.compile(r"[^0-9a-f]")
+
+
+def host_of(device: Device) -> str:
+    """What to dial. The management address, else any address, else the name.
+
+    The name last and bare: a short host name is what resolves on this estate's
+    jump host, and netmapper adds no domain of its own.
+    """
+    return next((address for address in device.addresses if address), "") or short_name(device.name)
 
 
 def normalize_mac(raw: str | None) -> str:
@@ -123,6 +138,11 @@ class Port:
     speed_mbps: int | None = None
     mac: str = ""
     mlt_id: int | None = None
+    # How many things LLDP saw on this port that are not network gear: a phone,
+    # a printer, a server. A count and nothing else - what they are is endpoint
+    # data, which is `find`'s to answer live and never the snapshot's (0022,
+    # 0036). Zero is "nothing seen", not "nothing there".
+    endpoints: int = 0
 
 
 @dataclass
@@ -326,6 +346,14 @@ class RunInfo:
     schema_version: int = SCHEMA_VERSION
     counts: dict[str, int] = field(default_factory=dict)
     anonymized: bool = False
+    # Why the run stopped before it ran out of devices, if it did: the time
+    # budget, somebody declining a wave, or ctrl-c. Empty means it finished.
+    # A plan with this set is still a plan - it says so on itself (0036).
+    stopped: str = ""
+
+    @property
+    def complete(self) -> bool:
+        return not self.stopped
 
 
 @dataclass

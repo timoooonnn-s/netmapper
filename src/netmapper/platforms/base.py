@@ -11,10 +11,13 @@ declares only the shape it needs, below.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, TypeVar, runtime_checkable
 
+import fabric_weft as weft
+
+from ..commands import Defaults
 from ..model import Device, Source
 
 
@@ -96,8 +99,13 @@ class Platform(Protocol):
     netmiko_device_type: str
     # The one command that makes this family introduce itself. `collect` runs it
     # to find out what it has dialled, so it must be cheap, read-only, and
-    # answerable before anything is known about the box (0032).
+    # answerable before anything is known about the box (0032). An instance
+    # attribute, not a constant: `commands.toml` may correct it (0035).
     probe: str
+    # Every command this platform knows how to send, as the code ships them,
+    # labelled. The labels are the contract - each feeds one parser - and the
+    # text is what a file may override (0035).
+    defaults: Defaults
 
     def identifies(self, banner: str) -> bool:
         """True when this platform recognises itself in a probe's reply.
@@ -140,3 +148,42 @@ def collect_steps(
         except Exception as exc:
             device.problems.append(f"{command}: {exc}")
     return output
+
+
+RecordT = TypeVar("RecordT")
+Parse = Callable[..., "weft.ParseResult[RecordT]"]
+
+
+def records(
+    device: Device, output: dict[str, str], label: str, parse: Parse[RecordT]
+) -> tuple[RecordT, ...]:
+    """Parse one step's output, noting on the device anything unreadable in it."""
+    text = output.get(label)
+    if text is None:  # the command itself failed; collect_steps already said so
+        return ()
+    result = parse(text)
+    note_skipped(device, result)
+    return result.records
+
+
+def note_skipped(device: Device, result: weft.ParseResult[Any]) -> None:
+    """Record lines the parser could not read - but not an empty table.
+
+    fabric-weft reports a missing table as a skipped line with no text. On a
+    switch with no MLT and no vIST that is the honest answer, not a problem, and
+    a plan full of "no MLT table" is a plan nobody reads (0005 cuts the other
+    way here: a gap is drawn, an absence is not a gap).
+    """
+    for skipped in result.skipped:
+        if skipped.line.strip():
+            device.problems.append(f"{result.command}: {skipped.reason}: {skipped.line.strip()}")
+
+
+def uptime_word(uptime: Any) -> str:
+    """A timedelta from a switch; the short word the inventory layer prints."""
+    seconds = int(getattr(uptime, "total_seconds", lambda: 0)())
+    if seconds <= 0:
+        return ""
+    days, rest = divmod(seconds, 86400)
+    hours, minutes = divmod(rest // 60, 60)
+    return f"{days}d {hours:02d}h{minutes:02d}" if days else f"{hours:02d}h{minutes:02d}"

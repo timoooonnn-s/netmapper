@@ -17,7 +17,15 @@ from __future__ import annotations
 from collections.abc import Iterator
 from xml.sax.saxutils import escape
 
-from ..layers import Layer, device_colour, link_label, link_style, node_lines, speed_word
+from ..layers import (
+    Layer,
+    device_colour,
+    guessed_role,
+    link_label,
+    link_style,
+    node_lines,
+    speed_word,
+)
 from ..layout import Box, Geometry, GroupBox, link_ends
 from ..model import Device, Link, Plan, Status
 
@@ -154,6 +162,8 @@ def legend_words(plan: Plan) -> list[str]:
         "dashed line: a hint, not a fact",
         "dashed box: never logged in to",
     ]
+    if any(guessed_role(device) for device in plan.devices.values()):
+        parts.append("role with a ?: from its host name, not from the box")
     if plan.findings:
         criticals = sum(1 for finding in plan.findings if finding.severity == "critical")
         parts.append(f"{len(plan.findings)} findings, {criticals} critical")

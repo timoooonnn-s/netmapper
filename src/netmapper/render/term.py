@@ -18,9 +18,10 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 
 from ..drift import Drift
-from ..layers import speed_word
+from ..layers import guessed_role, speed_word
 from ..locate import Answer
 from ..model import Device, Finding, Plan, Status
+from ..scope import Candidate
 from ..site import Placement
 
 INDENT = "  "
@@ -80,7 +81,7 @@ def _device_lines(devices: Sequence[Device]) -> list[str]:
 
 def _device_words(device: Device) -> str:
     if device.status is not Status.READ:
-        known = device.vendor or device.model or device.description or ""
+        known = guessed_role(device) or device.vendor or device.model or device.description
         return f"{device.status}{' - ' + known if known else ''}"
     parts = [device.model, device.release]
     if device.nickname:
@@ -238,3 +239,41 @@ def runs(run_ids: Sequence[str], base: str) -> str:
     lines.append("")
     lines.append(f"latest: {run_ids[-1]}")
     return "\n".join(lines)
+
+
+def dial_plan(candidates: Sequence[Candidate], findings: Sequence[Finding]) -> str:
+    """What a real run would log in to, from one session's worth of knowledge.
+
+    The point of `--dry-run`: the list is produced by the code that would do the
+    dialling, so narrowing the scope and running it again is a cheap, honest
+    loop - one login per attempt - until the list is the one you meant (0036).
+    """
+    lines = ["", f"a real run would log in to {len(candidates)} device(s) next:"]
+    if not candidates:
+        lines.append(f"{INDENT}nothing - the seed is as far as this scope goes")
+    for why, group in _by_reason(candidates):
+        lines.append("")
+        lines.append(f"{INDENT}{len(group)} because {why}")
+        for candidate in group:
+            what = "  ".join(
+                part
+                for part in (candidate.role, candidate.platform, f"{candidate.hops} hop(s) out")
+                if part
+            )
+            lines.append(f"{INDENT}{INDENT}{candidate.label:<28} {candidate.address:<16} {what}")
+    left_out = [finding for finding in findings if finding.rule == "out-of-scope"]
+    if left_out:
+        lines.append("")
+        lines.append("and would leave out:")
+        lines.extend(f"{INDENT}{finding.title}" for finding in left_out)
+    lines.append("")
+    lines.append("no files were written. Drop --dry-run to do it, or narrow it first:")
+    lines.append(f"{INDENT}--scope seed|fabric|site   --depth N   --dial-only PATTERN   --for 5m")
+    return "\n".join(lines)
+
+
+def _by_reason(candidates: Sequence[Candidate]) -> list[tuple[str, list[Candidate]]]:
+    grouped: dict[str, list[Candidate]] = {}
+    for candidate in sorted(candidates, key=lambda c: (c.why, c.hops, c.label)):
+        grouped.setdefault(candidate.why, []).append(candidate)
+    return sorted(grouped.items())

@@ -138,11 +138,14 @@ def _zoom_controls() -> list[str]:
     to move over it.
     """
     return [
-        '<div class="zoom">',
+        '<div class="zoombar">',
         '<button class="zoom" id="zoom-out" title="smaller">&minus;</button>',
-        '<span id="zoom-level">fit</span>',
+        '<input id="zoom-level" type="text" inputmode="numeric" size="4" value="fit" '
+        'title="type a percentage and press enter" aria-label="zoom percentage">',
         '<button class="zoom" id="zoom-in" title="bigger">+</button>',
         '<button class="zoom" id="zoom-fit" title="the whole plan in the pane">fit</button>',
+        '<button class="zoom" id="focus-clear" hidden '
+        'title="show the whole plan again (esc)">unfocus</button>',
         "</div>",
     ]
 
@@ -152,9 +155,12 @@ def _side_panel(plan: Plan) -> list[str]:
     return [
         '<aside id="side">',
         '<section id="detail"><p class="hint">Click a device for its detail. '
-        "Drag one to move it - that is not saved anywhere, by design. "
+        "Double-click one to keep just it and its neighbours - shift and "
+        "double-click to add another. Escape, or a double-click on the background, "
+        "shows everything again. "
+        "Drag a device to move it; that is not saved anywhere, by design. "
         "Drag the background to move about the plan; ctrl and the wheel, or the "
-        "buttons above, to zoom.</p></section>",
+        "buttons above, to zoom - or type a percentage into the box.</p></section>",
         f'<section id="findings"><h2>Findings ({len(plan.findings)}'
         f"{f', {criticals} critical' if criticals else ''})</h2>"
         '<ul id="finding-list"></ul></section>',
@@ -174,8 +180,17 @@ def _svg(plan: Plan, geometry: Geometry) -> str:
 
 
 def _svg_body(plan: Plan, geometry: Geometry) -> Iterator[str]:
+    group_of = {
+        device_id: frame.group.label
+        for frame in geometry.groups
+        for device_id in frame.group.members
+    }
     for frame in geometry.groups:
-        yield from svg.group_frame(frame)
+        yield (
+            f'<g class="frame" data-group="{escape(frame.group.label)}">'
+            + "".join(svg.group_frame(frame))
+            + "</g>"
+        )
 
     ends = link_ends(geometry, plan.links)
     for link in geometry.drawable(plan.links):
@@ -201,6 +216,7 @@ def _svg_body(plan: Plan, geometry: Geometry) -> Iterator[str]:
             )
         yield (
             f'<g class="device" data-id="{escape(device_id)}" '
+            f'data-group="{escape(group_of.get(device_id, ""))}" '
             f'data-find="{escape(_searchable(device))}" tabindex="0">' + "".join(pieces) + "</g>"
         )
 
@@ -311,18 +327,30 @@ background:var(--panel);border-bottom:1px solid var(--line)}
 header h1{margin:0;font-size:17px}
 header p{margin:2px 0 0;color:var(--dim);font-size:12px;white-space:pre}
 .titles{margin-right:auto}
-.layers,.zoom{display:flex;gap:6px;align-items:center}
+.layers,.zoombar{display:flex;gap:6px;align-items:center}
 button.layer,button.zoom{font:inherit;font-size:13px;padding:5px 12px;border:1px solid var(--line);
 background:#fff;border-radius:999px;cursor:pointer}
 button.zoom{padding:5px 10px;min-width:34px}
 button.layer[aria-pressed=true]{background:var(--ink);color:#fff;border-color:var(--ink)}
-#zoom-level{color:var(--dim);font-size:12px;min-width:3.6em;text-align:center}
+#zoom-level{font:inherit;color:var(--dim);font-size:12px;width:4.4em;text-align:center;
+border:1px solid var(--line);border-radius:6px;padding:4px 2px}
 #search{font:inherit;padding:6px 10px;border:1px solid var(--line);
 border-radius:6px;min-width:260px}
 main{display:flex;align-items:stretch;height:calc(100vh - 62px)}
-#canvas{flex:1;overflow:auto;background:#fff}
+/* The plan sits in the middle of its pane with room around it. A 440-device
+   canvas scaled to fit used to start hard against the top left corner with its
+   right-hand half out of the pane, which reads as a plan that is broken rather
+   than a plan that is big (0038). */
+/* The plan is centred with `margin:auto` on the child, not with
+   `justify-content`, and nothing clamps its width. Both matter above 100%:
+   `max-width` silently pinned a 230-device plan to the pane's width whatever
+   the zoom said, and `justify-content:center` on an overflowing flex child
+   makes its left edge unreachable - you cannot scroll to what is off the
+   start of the box. `margin:auto` centres while it fits and gives way to the
+   scrollbars when it does not (0041). */
+#canvas{flex:1;overflow:auto;background:#fff;display:flex;padding:28px}
 #canvas.panning{cursor:grabbing}
-#plan-svg{display:block;width:100%;height:auto;min-width:720px}
+#plan-svg{display:block;flex:none;margin:auto;height:auto}
 aside{width:360px;flex:none;border-left:1px solid var(--line);background:var(--panel);
 overflow:auto;padding:14px 16px}
 aside h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--dim);
@@ -355,15 +383,18 @@ g.device{cursor:grab}
 g.device rect{transition:none}
 g.device.dim{opacity:.22}
 g.device.picked rect.node{stroke:#202124;stroke-width:3}
+g.device.focused rect.node{stroke:#1a73e8;stroke-width:3}
 g.link.dim{opacity:.12}
+g.device.hidden,g.link.hidden,g.frame.hidden{display:none}
 /* A narrow window is a flex row with a 360px panel in it, which leaves the
    picture nothing at all - the plan vanishes and the panel is the page. Below
    that width the two stack instead, picture first. */
 @media (max-width:900px){main{flex-direction:column;height:auto}
 #canvas{height:70vh;flex:none}
 aside{width:auto;border-left:0;border-top:1px solid var(--line)}}
-@media print{header .layers,header .zoom,#search,aside{display:none}main{height:auto}
-#canvas{overflow:visible}#plan-svg{width:100%!important;min-width:0!important}}
+@media print{header .layers,header .zoombar,#search,aside{display:none}main{height:auto}
+#canvas{overflow:visible;padding:0;display:block}
+#plan-svg{width:100%!important;min-width:0!important}}
 """
 
 _SCRIPT = """
@@ -515,9 +546,76 @@ groups.forEach(function (group) {
   list.appendChild(item);
 });
 
+/* focus: keep a device and what it is cabled to, hide the rest.
+
+   The ask behind this is "which of these four hundred boxes are mine, and what
+   do they touch" - a question a plan this size cannot answer while every box is
+   on screen. Nothing is deleted and nothing is written: it is the same picture
+   with the rest of it out of the way, and escape brings it all back (0038).
+   Hidden, not dimmed, because at this scale dimmed spaghetti is still
+   spaghetti. */
+var focused = {};
+var clearFocus = document.getElementById('focus-clear');
+var frames = Array.prototype.slice.call(document.querySelectorAll('g.frame'));
+
+function neighboursOf(wanted) {
+  var keep = {};
+  Object.keys(wanted).forEach(function (id) { keep[id] = true; });
+  links.forEach(function (link) {
+    if (wanted[link.dataset.a]) { keep[link.dataset.b] = true; }
+    if (wanted[link.dataset.b]) { keep[link.dataset.a] = true; }
+  });
+  return keep;
+}
+
+function focusOn(id, add) {
+  if (!id) {
+    focused = {};
+  } else {
+    if (!add) { focused = {}; }
+    if (focused[id]) { delete focused[id]; } else { focused[id] = true; }
+  }
+  var picked = Object.keys(focused);
+  var keep = picked.length ? neighboursOf(focused) : null;
+  nodes.forEach(function (node) {
+    var id_ = node.dataset.id;
+    node.classList.toggle('hidden', !!keep && !keep[id_]);
+    node.classList.toggle('focused', !!focused[id_]);
+  });
+  links.forEach(function (link) {
+    var ends = keep && keep[link.dataset.a] && keep[link.dataset.b];
+    var touches = !keep || focused[link.dataset.a] || focused[link.dataset.b];
+    link.classList.toggle('hidden', !!keep && !(ends && touches));
+  });
+  frames.forEach(function (frame) {
+    var key = frame.dataset.group;
+    var alive = nodes.some(function (node) {
+      return node.dataset.group === key && !node.classList.contains('hidden');
+    });
+    frame.classList.toggle('hidden', !alive);
+  });
+  clearFocus.hidden = !picked.length;
+  clearFocus.textContent = picked.length > 1 ? 'unfocus ' + picked.length : 'unfocus';
+}
+
+clearFocus.addEventListener('click', function () { focusOn(null); });
+
+/* Double-click anywhere that is not a device to come back out of a focused
+   view. The button and Escape both still work; this is the one you reach for
+   without being told, because double-click is what got you in. It cannot
+   collide with focusing a device - that listener is on the device and this one
+   checks it was not the target - and panning is a drag, not a double-click. */
+document.getElementById('canvas').addEventListener('dblclick', function (event) {
+  if (!event.target.closest('g.device')) { focusOn(null); }
+});
+
 /* click or keyboard for detail */
 nodes.forEach(function (node) {
   node.addEventListener('click', function () { show(node.dataset.id); });
+  node.addEventListener('dblclick', function (event) {
+    event.preventDefault();
+    focusOn(node.dataset.id, event.shiftKey);
+  });
   node.addEventListener('keydown', function (event) {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
@@ -604,11 +702,26 @@ svg.addEventListener('pointercancel', function () { held = null; });
 var canvas = document.getElementById('canvas');
 var view = svg.viewBox.baseVal;
 var readout = document.getElementById('zoom-level');
-var STEPS = [0.2, 0.25, 0.33, 0.5, 0.67, 0.8, 1, 1.25, 1.5, 2, 3, 4];
+/* The ceiling is for reading a port label on a plan of four hundred, where
+   `fit` is about 15%: 400% was not enough headroom once that was the normal
+   case. The floor is below any plan's `fit`, so stepping down always moves. */
+var STEPS = [0.05, 0.1, 0.2, 0.25, 0.33, 0.5, 0.67, 0.8, 1, 1.25, 1.5, 2, 3, 4, 6, 8];
 var zoom = 0;  /* 0 means fit: the factor follows the pane */
 
+function paneSize() {
+  var style = getComputedStyle(canvas);
+  var padX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+  var padY = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+  return { width: canvas.clientWidth - padX, height: canvas.clientHeight - padY };
+}
+
+/* `fit` is the whole plan in the pane, both ways. Fitting the width alone put
+   the bottom four thousand pixels of an estate plan below the fold, which looks
+   like a plan with its lower half missing (0038). */
 function fitFactor() {
-  return view && view.width ? canvas.clientWidth / view.width : 1;
+  if (!view || !view.width || !view.height) { return 1; }
+  var pane = paneSize();
+  return Math.min(pane.width / view.width, pane.height / view.height);
 }
 
 function factor() {
@@ -623,15 +736,8 @@ function applyZoom(next, at) {
     y: (canvas.scrollTop + point.y) / before
   };
   zoom = next;
-  if (!zoom) {
-    svg.style.width = '';
-    svg.style.minWidth = '';
-    readout.textContent = 'fit';
-  } else {
-    svg.style.width = (view.width * zoom).toFixed(0) + 'px';
-    svg.style.minWidth = '0';
-    readout.textContent = Math.round(zoom * 100) + '%';
-  }
+  svg.style.width = (view.width * factor()).toFixed(0) + 'px';
+  readout.value = zoom ? Math.round(zoom * 100) + '%' : 'fit';
   var after = factor();
   canvas.scrollLeft = held_at.x * after - point.x;
   canvas.scrollTop = held_at.y * after - point.y;
@@ -656,6 +762,24 @@ document.getElementById('zoom-in').addEventListener('click', function () { stepZ
 document.getElementById('zoom-out').addEventListener('click', function () { stepZoom(-1); });
 document.getElementById('zoom-fit').addEventListener('click', function () { applyZoom(0); });
 
+/* type a percentage. Anything that is not a number means fit, so clearing the
+   box or typing 'fit' does the obvious thing. */
+function typedZoom() {
+  var asked = parseFloat(readout.value.replace('%', ''));
+  if (!isFinite(asked) || asked <= 0) { applyZoom(0); return; }
+  var wanted = asked > 5 ? asked / 100 : asked;  /* 150 or 1.5, both mean 150% */
+  applyZoom(Math.min(STEPS[STEPS.length - 1], Math.max(0.02, wanted)));
+}
+readout.addEventListener('change', typedZoom);
+readout.addEventListener('keydown', function (event) {
+  if (event.key === 'Enter') { event.preventDefault(); typedZoom(); readout.blur(); }
+});
+readout.addEventListener('focus', function () { readout.select(); });
+
+/* `fit` follows the pane, so it has to be recomputed when the pane changes */
+window.addEventListener('resize', function () { if (!zoom) { applyZoom(0); } });
+applyZoom(0);
+
 canvas.addEventListener('wheel', function (event) {
   if (!event.ctrlKey && !event.metaKey) { return; }
   event.preventDefault();
@@ -666,7 +790,10 @@ canvas.addEventListener('wheel', function (event) {
 }, { passive: false });
 
 document.addEventListener('keydown', function (event) {
-  if (event.target && event.target.id === 'search') { return; }
+  if (event.target && (event.target.id === 'search' || event.target.id === 'zoom-level')) {
+    return;
+  }
+  if (event.key === 'Escape') { focusOn(null); }
   if (event.key === '+' || event.key === '=') { stepZoom(1); }
   else if (event.key === '-' || event.key === '_') { stepZoom(-1); }
   else if (event.key === '0') { applyZoom(0); }

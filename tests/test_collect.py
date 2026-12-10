@@ -14,9 +14,11 @@ from collections.abc import Callable
 import pytest
 from conftest import Estate
 
-from netmapper.collect import Discovery, Options, _is_network_gear
+from netmapper.claims import is_endpoint, is_network_gear
+from netmapper.collect import Discovery
 from netmapper.model import Device, Link, Plan, Source, Status
-from netmapper.platforms.base import Collected
+from netmapper.scope import Options
+from netmapper.site import SitePattern, SiteRules
 
 FE01, FE02, FE03, FE04 = (
     "0c52.cf92.0084",
@@ -209,8 +211,14 @@ def test_discovery_stops_at_the_session_limit(estate: BuildEstate) -> None:
 
 
 def test_without_expansion_only_the_fabric_is_dialled(lab: Estate) -> None:
-    """A fabric member is ours by definition; everything else is a choice."""
-    plan = discover(lab, expand=False)
+    """A fabric member is ours by definition; everything else is a choice.
+
+    `expand_hops = 0` is the whole of how that is said now. There used to be a
+    boolean beside it, and the devices it stopped were dropped with no
+    out-of-scope finding at all - a limit that hides what it refused (0012,
+    0039).
+    """
+    plan = discover(lab, expand_hops=0)
     assert sorted(lab.dialled) == sorted(LAB)  # all four are fabric members
     assert len(plan.read_devices()) == 4
 
@@ -226,7 +234,7 @@ def test_without_expansion_only_the_fabric_is_dialled(lab: Estate) -> None:
     ],
 )
 def test_only_bridges_and_routers_are_worth_a_login(capabilities: str, gear: bool) -> None:
-    assert _is_network_gear(capabilities) is gear
+    assert is_network_gear(capabilities) is gear
 
 
 # --------------------------------------------------------------------- scope
@@ -276,45 +284,6 @@ def test_the_fabric_is_never_cut_by_the_expansion_limit(lab: Estate) -> None:
     assert len(plan.read_devices()) == 4
 
 
-def test_fabric_engine_only_leaves_another_platform_after_the_banner(lab: Estate) -> None:
-    """It logs in, reads `show sys-info`, and stops there - no other command.
-
-    The lab is all Fabric Engine, so the test swaps in a platform that claims
-    everything: what it proves is that a box the mode does not want is left
-    before it is read, is still on the plan, and says why.
-    """
-    plan = Discovery(
-        lab,
-        platforms=[_ClaimsEverything()],
-        options=Options(fabric_engine_only=True),
-    ).run(SEED)
-    assert lab.dialled == [SEED]  # the roster never arrived, so nothing followed
-    # One probe, not three: the other families' probes would be round trips
-    # spent on a box this run is going to decline anyway (0032).
-    assert lab.commands_to(SEED) == ["show sys-info"]
-    # Opened with the only profile this test handed in, and only once: the mode
-    # never reaches for a second login to a box it has already declined.
-    assert lab.profiles == [(SEED, "generic")]
-    assert plan.read_devices() == []
-    assert plan.devices[SEED].status is Status.SEEN  # not failed: we chose to stop
-    assert any("reads Fabric Engine only" in title for title in _scope_findings(plan))
-
-
-def test_fabric_engine_only_does_not_dial_what_lldp_already_named(lab: Estate) -> None:
-    """A description is a free answer, so the mode uses it before the login.
-
-    An empty description is not an answer and never a reason to skip: the
-    banner settles those, one command in.
-    """
-    discovery = Discovery(lab, options=Options(fabric_engine_only=True))
-    engine = Device(id="a", description="5520-24T-FabricEngine (9.4.0.0)")
-    junos = Device(id="b", description="Juniper Networks, Inc. ex4300-48t, JUNOS 20.4R3")
-    quiet = Device(id="c")
-    assert discovery._looks_fabric_engine(engine) is True
-    assert discovery._looks_fabric_engine(junos) is False
-    assert discovery._looks_fabric_engine(quiet) is True
-
-
 def test_the_profile_a_session_opens_with_comes_from_what_is_already_known(
     lab: Estate,
 ) -> None:
@@ -337,35 +306,6 @@ def test_the_profile_a_session_opens_with_comes_from_what_is_already_known(
     assert discovery._profile_for(engine).netmiko_device_type == "extreme_vsp"
     assert discovery._profile_for(quiet).netmiko_device_type == "extreme_vsp"
     assert discovery._profile_for(named).netmiko_device_type == "extreme_vsp"
-
-
-def test_fabric_engine_only_opens_fabric_engine_sessions_and_no_others(lab: Estate) -> None:
-    """The mode's promise is about the login, not only about the reading.
-
-    A box LLDP called a Juniper is normally dialled as one. In this mode it is
-    not dialled at all - and if it is reached some other way, the session that
-    reaches it is a Fabric Engine session, because that is the one profile this
-    run was told to use (0028).
-    """
-    discovery = Discovery(lab, options=Options(fabric_engine_only=True))
-    junos = Device(id="b", description="Juniper Networks, Inc. ex4300-48t, JUNOS 20.4R3")
-    assert discovery._profile_for(junos).netmiko_device_type == "extreme_vsp"
-
-
-class _ClaimsEverything:
-    """A platform that recognises any banner, to stand in for a foreign box."""
-
-    key = "something-else"
-    netmiko_device_type = "generic"
-    probe = "show sys-info"
-
-    def identifies(self, banner: str) -> bool:
-        return True
-
-    def collect(
-        self, runner: object, device: Device, *, deep: bool, keep_routes: bool = False
-    ) -> Collected:  # pragma: no cover - the mode stops before this
-        raise AssertionError("fabric-engine-only must not read a foreign platform")
 
 
 def test_only_the_named_sites_are_read(lab: Estate) -> None:
@@ -422,3 +362,100 @@ def test_a_service_says_when_nothing_is_attached_to_it_here(lab: Estate) -> None
     assert not fan.attached
     assert fan.ports == ()
     assert fan.mlts == ()
+
+
+# ------------------------------------------------------- what a run will not do
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "gear", "endpoint"),
+    [
+        ("Br / Br", True, False),  # VOSS writes words
+        ("Br / Rt", True, False),
+        ("rB / rB", True, False),  # BOSS writes IEEE flag letters: a switch
+        ("", False, False),  # no idea, which is not a reason to drop a node
+        ("S", False, True),  # a station
+        ("B,T", False, True),  # a phone with a switch port in it is a phone
+        ("W", False, True),  # an access point
+        ("Telephone", False, True),
+    ],
+)
+def test_lldp_capabilities_are_read_in_both_notations(
+    capabilities: str, gear: bool, endpoint: bool
+) -> None:
+    """`rB / rB` is a router-capable bridge, and netmapper used to read it as
+    neither - so an ERS's neighbours were never crawled through (0036).
+    """
+    assert is_network_gear(capabilities) is gear
+    assert is_endpoint(capabilities) is endpoint
+
+
+def test_a_phone_is_a_count_on_a_port_not_a_node(estate: BuildEstate) -> None:
+    """An estate has thousands of them, they are on no layer (0007) and what is
+    plugged in where is `find`'s question, asked live (0022, 0036).
+    """
+    plan = Discovery(estate(dict(LAB)), options=Options(workers=1)).run(SEED)
+    assert not [
+        device for device in plan.devices.values() if "phone" in (device.description or "").lower()
+    ]
+
+
+def test_the_roster_does_not_say_how_far_away_a_member_is(estate: BuildEstate) -> None:
+    """`--depth 1` used to read a two-hundred-switch fabric, because the roster
+    named every member in one go and they were all filed as one hop out. A
+    roster states membership; distance comes from an adjacency (0037).
+    """
+    deep = Discovery(estate(dict(LAB)), options=Options(workers=1)).run(SEED)
+    shallow = Discovery(estate(dict(LAB)), options=Options(workers=1, max_hops=1)).run(SEED)
+    assert len(shallow.devices) == len(deep.devices)  # every member is still named
+    read = sum(1 for d in shallow.devices.values() if d.status is Status.READ)
+    assert read <= sum(1 for d in deep.devices.values() if d.status is Status.READ)
+
+
+def test_a_declined_wave_keeps_what_was_read(estate: BuildEstate) -> None:
+    """Saying no stops the run and leaves a plan behind, with a finding on it
+    saying there is less of it than there would have been (0036).
+    """
+    plan = Discovery(
+        estate(dict(LAB)),
+        options=Options(workers=1),
+        ask=lambda number, wave, seconds: False,
+    ).run(SEED)
+    assert "declined" in plan.run.stopped
+    assert not plan.run.complete
+    assert [f for f in plan.findings if f.rule == "run-stopped"]
+    assert sum(1 for d in plan.devices.values() if d.status is Status.READ) == 1
+
+
+def test_a_dry_run_reports_instead_of_dialling(estate: BuildEstate) -> None:
+    discovery = Discovery(estate(dict(LAB)), options=Options(workers=1, dry_run=True))
+    plan = discovery.run(SEED)
+    assert discovery.sessions == 1
+    assert discovery.candidates
+    assert all(candidate.why for candidate in discovery.candidates)
+    assert sum(1 for d in plan.devices.values() if d.status is Status.READ) == 1
+
+
+def test_the_seed_site_is_worked_out_after_the_seed_is_read(lab: Estate) -> None:
+    """`--scope site` cannot be a flag value: a site comes from a name, and a
+    seed is usually an address, so nobody knows which site it is until the box
+    has said what it is called (0036).
+    """
+    rules = SiteRules(patterns=(SitePattern.of("Home", "fe-01"), SitePattern.of("Away", "fe-0*")))
+    plan = Discovery(lab, options=Options(workers=1, seed_site_only=True, site_rules=rules)).run(
+        SEED
+    )
+    assert lab.dialled == [SEED]  # the other three are at "Away"
+    assert any("it is at site Away" in title for title in _scope_findings(plan))
+    assert plan.devices[FE01].status is Status.READ
+
+
+def test_a_seed_with_no_site_stops_a_site_scoped_run(lab: Estate) -> None:
+    """ "Unplaced" is where everything whose name says nothing ends up, not a
+    site. Scoping to it would read every oddly named box in the estate, which
+    is not what somebody asking for one site meant (0039).
+    """
+    plan = Discovery(lab, options=Options(workers=1, seed_site_only=True)).run(SEED)
+    assert lab.dialled == [SEED]
+    assert "does not place it at a site" in plan.run.stopped
+    assert [f for f in plan.findings if f.rule == "run-stopped"]

@@ -47,14 +47,171 @@ runs as a person, under their own credentials, never as a service account (0021)
 
 ---
 
+## 3. The firewall and load balancer patterns are the ones you were unsure of
+
+You gave four naming patterns and said the last two were the shaky ones:
+
+```
+switches      ??-??-s00-??*
+routers       ??-??-j00-??*   ??-??-c00-??*
+firewalls     fw-???-???*      (not 100% sure)
+loadbalancers adc-???-???*     (not 100% sure)
+```
+
+They are in `netmapper.toml.example` exactly as written, and they are a config
+edit away from being right - which is the whole point of 0034, so this is not
+blocking anything. Two things would make them worth trusting:
+
+- **Check them against a real list of firewall and ADC names.** A pattern that
+  is too narrow costs you a grey box on the plan; one that is too broad labels
+  something as a firewall that is not. Both are visible - the class is drawn
+  with a `?` and `netmapper show` names the pattern that matched - so you can
+  check the first plan and fix the file.
+- **Tell me if four classes is not enough.** `[roles]` has switch, router,
+  firewall, loadbalancer. If this estate needs wireless controllers, WAN routers
+  or server-facing leaves as their own class on the plan, that is a line in
+  `names.ROLE_WORDS` plus a colour, not a redesign. I did not invent classes
+  nobody asked for.
+
+`[dial] only` ships set to **switches only**, because that is where you said
+your own knowledge is best. Every other class is on the plan and never logged
+in to until you widen it.
+
+## 4. The commands are now a file, and two of them want somebody who knows
+
+`commands.toml` overrides any command netmapper sends, per platform and per
+software release, and `netmapper commands` prints the whole catalogue as that
+file (0035). Nothing is blocked - the shipped defaults are what they always
+were - but this is the file that exists for knowledge that is not mine:
+
+- **The Junos commands have still never run against a real box.** They are
+  `show version`, `show interfaces terse` and `show lldp neighbors`, read off
+  vendor documentation (0031). If somebody who runs Junos tells you those are
+  wrong or thin, the fix is two lines in `commands.toml` on the day they say so,
+  and no release of this tool.
+- **The ERS firmware spread.** `[boss.release."v6*"]` and friends exist for
+  exactly the case where the switch in the next cabinet does not take the same
+  words. Whether this estate actually needs one, only a run against the older
+  stacks will say.
+- **Firewalls and load balancers have no commands at all yet**, because they
+  have no parser - and a command whose output nobody reads is a round trip for
+  nothing. They are on the plan as classified nodes (question 3) and are never
+  dialled. Adding one for real is a parser in fabric-weft plus a platform module
+  here; the commands half is then a file, which is the point of 0035.
+
+**One gap I found and did not close.** `netmapper find` sends Fabric Engine
+commands - `show ip arp`, `show vlan mac-address-entry`, `show i-sid
+mac-address-entry` - to whatever device the fabric pointed it at, whatever
+platform that device turned out to be. On an ERS or a Junos box those are
+refused, which lands as a note on the answer rather than anything worse, so
+`find` still works and says where it looked. Making it ask each platform its own
+question is a change to `locate`, not to this, and it wants your word on whether
+finding a MAC on a non-fabric switch is something you actually do.
+
+## 5. The first run in your estate said more about the tool than the network
+
+Answered in code, listed here because it is worth knowing what changed about a
+tool you have already run once (0036, 0037, 0038):
+
+- `--depth 3` was doing nothing. The crawl stops at whichever of `--depth` and
+  `--expand-hops` is tighter; with the default `--expand-hops 2`, a `--depth` of
+  2 or more changed nothing at all. The bounds line now names the binding limit.
+- `--depth 1` read two hundred switches because fabric members were filed as
+  one hop out for having been named in the roster. `--depth` now binds the
+  fabric; a member at unknown distance is drawn, not dialled.
+- The plan drew two hundred groups of one box, because any host name without a
+  site prefix in it was taken to be its own site. Start a run with
+  `netmapper plan <seed> --dry-run` now: one login, and it prints what it would
+  do next.
+
+**What I would still like from you:** the output of `show isis adjacencies`
+from one of the switches where the uptime parse failed. I fixed what the error
+message implied (`7d 15:39:06`, and an interface with a space in its name), and
+the fix is tested against both - but I inferred the row's shape from a quoted
+error rather than from a capture, and I would rather be sure.
+
+## 6. `netmapper find` only speaks Fabric Engine, and the captures would fix that
+
+This is the biggest functional hole in the tool, and the only one I cannot
+close on my own.
+
+`find` takes a MAC or an IP and walks the stored plan to the switch the thing
+is actually plugged into. It is the whole answer to "where is this phone", and
+it is the reason the snapshot deliberately keeps no MAC or ARP tables (0022):
+those go stale in minutes, so `find` asks the switch live instead.
+
+Right now it asks three questions, and all three are Fabric Engine's:
+
+| what | the command |
+| --- | --- |
+| address to MAC | `show ip arp` |
+| MAC in a VLAN | `show vlan mac-address-entry` |
+| MAC in an L2 VSN | `show i-sid mac-address-entry` |
+
+Land on a BOSS/ERS or a Junos box and `find` now says so and stops, rather than
+sending VOSS commands to a switch that has never heard of them (0038). That is
+honest, but on a mixed estate it means a find can simply dead-end at the access
+layer, which is exactly where the thing you are looking for is plugged in.
+
+### What it would take
+
+The parsing all lives in fabric-weft and the pattern is established: a parser
+per table per family, `ParseResult` with skipped lines, and the catalogue in
+`commands.toml` so you can correct a command without a release. The work is
+small and boring **once there is something to write it against**. What is
+missing is the output.
+
+**Per family, from one real switch each:**
+
+For **BOSS / ERS** (the access layer, and the one that matters most):
+
+```
+show mac-address-table
+show arp-table
+show vlan interface info
+```
+
+For **Junos**:
+
+```
+show ethernet-switching table
+show arp
+show interfaces descriptions
+```
+
+For either, if the box is stacked or has more than a handful of ports, the
+output of a full table rather than a trimmed one - the thing that breaks a
+table parser is the second page header, the continuation line and the "Total
+entries" footer, none of which show up in a five-row sample.
+
+**How to send them:** the same way as the other captures - paste, or a file per
+command named after it. Anonymised is fine and I will not need real MACs: what
+I need is the column layout, the header, the footer and one row of each kind
+the table can produce (a learned entry, a static one, one on a trunk, one on an
+MLT or LAG if the box has them).
+
+**What I will not do without them.** I could write both from vendor
+documentation, the way BOSS and Junos discovery was written (0031), and label
+the output as doc-derived under 0010. For `find` I do not think that is good
+enough: discovery is a drawing you can look at and sanity-check, while `find`
+is an answer somebody acts on - they walk to a rack and unplug a port. A
+doc-derived column offset that is wrong by one gives a confident wrong port
+number, and there is nothing in the output to tell you it is wrong. So this one
+waits for captures.
+
+**One thing I would decide differently if you disagree:** `find` could fall
+back to reading the *fabric* for the MAC and reporting the nearest fabric
+switch plus "it is somewhere behind this access switch, which I cannot read".
+That is a real partial answer and it would work today on your estate. Say the
+word and I will build it; I left it out because a partial answer that looks
+like a full one is the failure mode I trust least.
+
 ## In flight
 
 - **BOSS/ERS and Junos are written** (0031), from the captures in your other
   repositories and from vendor documentation, under 0010's rule that
   doc-derived output is labelled as such. They are on the `boss-and-junos`
   branch, not on `main`, waiting on fabric-weft's PR ahead of them.
-  `--fabric-engine-only` still gives you a run that touches only the family we
-  are sure of (0028).
 
 ---
 
@@ -92,8 +249,7 @@ Small, and listed only so nothing was changed quietly.
   box whose family we guessed wrong costs a second login: exactly one, counted
   against the same 200-session budget, and a run with no room left says so
   rather than quietly overrunning. Never guessed from a host name - a naming
-  convention is somebody's habit, not evidence. `--fabric-engine-only` is
-  unchanged and still opens Fabric Engine sessions and nothing else.
+  convention is somebody's habit, not evidence.
 - **Old ERS gear: the pin belongs to the host, not to netmapper** (0030). I read
   what switch-migrator does - it appends the SHA-1 key exchanges, CBC ciphers
   and `ssh-rsa`/`ssh-dss` host keys to the *end* of paramiko's preference lists,
@@ -143,10 +299,20 @@ Small, and listed only so nothing was changed quietly.
   against.
 - **Parallel links are drawn fanned out**, 15px apart, in all three renderers,
   so a two-member MLT looks like two cables.
-- **The bundle is a reproducible zipapp** carrying netmapper and fabric-weft -
-  parsers and session layer both - but not netmiko and paramiko, which are
-  compiled and belong to the jump host. It refuses an interpreter older than 3.11 with one sentence
-  rather than an `ImportError` about `StrEnum`.
+- **The bundle is one self-extracting text file that rebuilds this repository**
+  (0033), at your word: the same shape as TRuffle's and fabric-weft's, because a
+  delivery nobody runs the way the others are run is a delivery that does not
+  work. Move the file to the server, run it there, and the tree is on disk;
+  `./netmapper plan <seed>` runs it with nothing installed, and a newer bundle
+  run in the same folder updates that copy, removing only files a bundle
+  installed. The zipapp is gone. **Nothing of fabric-weft's is in it**, also at
+  your word - it is a separate repository with a bundle of its own, and a copy
+  in here would be a second truth about which parsers a host is running. So a
+  complete install on a bare host is two bundles; netmapper's unpacker looks for
+  the other one and says whether it found it, with the path it expects. netmiko
+  and paramiko are the jump host's own, as before. An interpreter older than
+  3.11 still gets one sentence rather than an `ImportError` about `StrEnum` -
+  now from `./netmapper`, which is the file such a Python can still parse.
 - **A device that answers ICMP but opens no session is `failed`, not
   `unreachable`.** It demonstrably answered, so "nothing is there" is the one
   thing it is not; the reason is on the device.

@@ -24,6 +24,8 @@ ROLE_COLOURS: dict[Role, str] = {
     Role.BCB: "#1f4e79",
     Role.BEB: "#2e75b6",
     Role.ROUTER: "#7030a0",
+    Role.FIREWALL: "#843c0c",
+    Role.LOADBALANCER: "#1f7a7a",
     Role.ACCESS: "#548235",
     Role.UNKNOWN: "#7f7f7f",
 }
@@ -82,7 +84,25 @@ def _role_word(device: Device) -> str:
         return "backbone core"
     if device.role is Role.BEB:
         return "backbone edge"
+    if device.role is Role.ACCESS:
+        return "access switch"
     return str(device.role)
+
+
+def guessed_role(device: Device) -> str:
+    """`firewall?` - the role word when a host name is all that suggested it.
+
+    The question mark is the whole point. A name pattern out of
+    `netmapper.toml` is what makes the ring of devices around the fabric
+    readable, and it is still somebody's naming convention rather than anything
+    a box said about itself (0034), so the plan marks it as a guess the same way
+    it dashes a one-sided link.
+    """
+    if device.role is Role.UNKNOWN:
+        return ""
+    if not any(item.source is Source.NAME for item in device.evidence):
+        return ""
+    return f"{_role_word(device)}?"
 
 
 def _port_summary(device: Device) -> str:
@@ -123,7 +143,7 @@ def _seen_line(device: Device) -> str:
     """One honest line for a device nobody logged into (decision 0005)."""
     if device.status is Status.READ:
         return ""
-    known = device.vendor or device.model or device.description
+    known = guessed_role(device) or device.vendor or device.model or device.description
     if known:
         return f"{known} - not read"
     return f"not read ({device.status})"

@@ -1,0 +1,76 @@
+# commands.toml - optional. Every command in here has a working default.
+#
+# What netmapper sends to a switch, and the one file where you get to change it
+# without waiting for a release of netmapper (decision 0035). Put it next to
+# where you run netmapper, or at ~/.config/netmapper/commands.toml, or point at
+# it with --commands FILE.
+#
+# Start here instead of from this file:
+#
+#     netmapper commands > commands.toml
+#
+# That prints every command netmapper would send, as valid TOML, marked with
+# where each one came from. Keep the lines you want to own and delete the rest -
+# anything absent falls back to the version that ships with netmapper, so a line
+# you delete is a line you get fixes for.
+#
+# ---------------------------------------------------------------------------
+# The shape
+#
+#   [<platform>]                      fabric_engine, boss, junos
+#   probe = "..."                     the command that makes the family name
+#                                     itself, run before anything is known
+#   [<platform>.steps]                label = command
+#   [<platform>.release."<pattern>"]  label = command, for those releases only
+#
+# **The label is not yours to invent.** Each one feeds a particular parser, so
+# `lldp` means "the output `show lldp neighbor` produces". netmapper refuses a
+# label it does not parse rather than spending a round trip on output nobody
+# reads. `netmapper commands` lists every label there is, per platform.
+#
+# **Every command must be a read.** It has to start with `show` or `display`,
+# and may not contain `;`, `&`, a backtick or a newline. netmapper has no code
+# that could send a configuration command and the session layer refuses one too
+# (decision 0002); this is the third lock, on the one door this file opens.
+# Note what it cannot judge for you: `show running-config` is read-only and
+# prints SNMP communities and RADIUS keys in the clear, and netmapper writes
+# artifacts people mail around. No parser here asks for it.
+#
+# **Release patterns** are the same dialect as netmapper.toml's host name
+# patterns: `?` any character, `0` any digit, `x` any letter, `*` anything. They
+# are matched against the release the box reported in its own identity command -
+# which is why identity is always read first, before the rest of the commands
+# are even chosen. The first matching block wins, so write the specific one
+# above the broad one.
+
+# ---------------------------------------------------------------------------
+# Fabric Engine / VOSS - the family this tool is for.
+
+# [fabric_engine.steps]
+# One worked example: if your boxes print a shorter neighbour table that the
+# parser is happier with, this is the whole change.
+# lldp = "show lldp neighbor summary"
+
+# [fabric_engine.release."8.*"]
+# A command that changed between major releases. Only boxes running 8.x get it.
+# lacp = "show lacp interface all"
+
+# ---------------------------------------------------------------------------
+# BOSS / ERS - a decade of firmware, so this is where a release block earns its
+# keep. The ERS in the next cabinet may not take the same words as this one.
+
+# [boss.release."v6*"]
+# interfaces = "show interfaces all"
+
+# ---------------------------------------------------------------------------
+# Juniper Junos - read off vendor documentation rather than a real capture, so
+# this is the platform most likely to need correcting. If somebody who knows
+# Junos tells you the right command, it goes here, and netmapper does not need
+# to change at all.
+
+# [junos]
+# probe = "show version brief"
+
+# [junos.steps]
+# interfaces = "show interfaces terse"
+# lldp = "show lldp neighbors"

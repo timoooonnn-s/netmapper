@@ -21,10 +21,11 @@ from collections.abc import Callable
 import pytest
 from conftest import Estate, Refused, Replay
 
-from netmapper.collect import Discovery, Options
+from netmapper.collect import Discovery
 from netmapper.model import Device, Role, Source, Status
 from netmapper.platforms import identify
 from netmapper.platforms.junos import KEY, PLATFORM, _role, port_key
+from netmapper.scope import Options
 
 DOC = "junos-doc-derived"
 AE = "junos-doc-derived-ae-parents"

@@ -5,7 +5,8 @@ every finding it can make. [README](../README.md) is the short version;
 [DESIGN](../DESIGN.md) is why it is shaped this way.
 
 Common to every command: `--config FILE` (a `netmapper.toml` to read),
-`--out DIR` (where runs are kept), `--user NAME` (who to log in as),
+`--commands FILE` (a [`commands.toml`](#commandstoml): what to send to each
+platform), `--out DIR` (where runs are kept), `--user NAME` (who to log in as),
 `--version`.
 
 ---
@@ -20,21 +21,85 @@ of the SPB fabric is named from that one session**, then dials those members,
 then follows LLDP outward to anything a neighbour called a bridge or a router.
 A device it never managed to read is still on the plan, with the reason.
 
+### Seeing what it will do first
+
+| flag | what it does |
+|---|---|
+| `--dry-run` | log in to the seed, print every device a real run would dial next and why, and stop. One session, no files written |
+| `--scope WORD` | one word for a set of limits: `seed`, `fabric`, `site` or `estate`. Every other flag still wins |
+| `--confirm` | ask before each wave of logins: `y` this one, `a` all the rest, `n` stop and keep what was read, `l` list them |
+| `--for TIME` | open no new sessions after `90s`, `5m`, `1h`. What was read is still written |
+
+**`--dry-run` is the first run to do on a network you have not mapped.** The
+list it prints comes from the same code that does the dialling, so it is not a
+guess about what would happen - it is what would happen. Narrowing and trying
+again costs one login:
+
+```
+a real run would log in to 148 device(s) next:
+
+  144 because a fabric member
+    gx-11-s72-p1                 10.11.72.1       access switch  fabric_engine  1 hop(s) out
+    ...
+  4 because LLDP calls it a bridge or a router
+    fw-fra-001                   10.11.9.4        firewall       2 hop(s) out
+
+and would leave out:
+  3 device(s) were not read because netmapper.toml says never dial "fw-???-???*"
+
+no files were written. Drop --dry-run to do it, or narrow it first:
+  --scope seed|fabric|site   --depth N   --dial-only PATTERN   --for 5m
+```
+
+**The four scopes.**
+
+| `--scope` | sessions | what you get |
+|---|---|---|
+| `seed` | **1** | the seed read; its whole fabric named, nicknamed and drawn from the IS-IS roster; every neighbour it can see drawn. Nothing else dialled |
+| `fabric` | the fabric | every fabric member read properly. No LLDP crawl at all |
+| `site` | bounded | the fabric and its neighbours, but only at the site the seed turns out to be at. Worked out *after* the seed is read, because a site comes from a name and a seed is usually an address |
+| `estate` | up to the cap | as far as the hop limits allow. The default |
+
 ### Scope: how far it goes
 
 | flag | what it does |
 |---|---|
-| `--depth N` | nothing more than N hops from the seed is dialled, fabric included |
-| `--expand-hops N` | how far past the seed the LLDP crawl may wander. Default **2**. The fabric is exempt: one login names every member, so reading all of them is bounded whatever the diameter |
-| `--no-expand` | the fabric only, follow no LLDP at all |
+| `--depth N` | nothing more than N hops from the seed is dialled, **fabric included**. `--depth 0` is the tightest run there is: one login, and every fabric member and LLDP neighbour still named on the plan from it |
+| `--expand-hops N` | how far past the seed the LLDP crawl may wander. Default **2**; **0** follows no LLDP at all. Fabric members are exempt from *this* limit - one login names every member, so reading the fabric is bounded whatever its diameter - but not from `--depth` |
+| `--with-endpoints` | draw the phones, printers and servers LLDP mentions as devices of their own, instead of counting them on the port they were seen on |
+| `--dial-only PATTERN` | log in to nothing but host names matching this (repeatable; adds to `[dial] only`) |
+| `--never-dial PATTERN` | never log in to a host name matching this (repeatable; adds to `[dial] never`). Beats `--dial-only` |
 | `--area AREA` | only read this SPB area (repeatable) |
 | `--site SITE` | only read this site, as `netmapper.toml` resolves site names (repeatable) |
-| `--fabric-engine-only` | dial Fabric Engine switches and nothing else. A device whose LLDP description names another platform is never dialled; one that turns out to be another platform is left after the banner, before any other command runs |
 | `--workers N` | sessions at a time. Default 4 |
 | `--pace SECONDS` | wait this long before each session opens |
 
 A scope limit is **a flag, not a cap**: what it left out is on the plan as an
 `out-of-scope` finding naming the devices and the reason.
+
+**The two hop limits are not independent.** The LLDP crawl stops at whichever
+of `--depth` and `--expand-hops` is tighter, so `--depth 3` with the default
+`--expand-hops 2` is the same run as neither flag. The bounds line names the one
+that is actually doing the work (0036).
+
+**A roster is not a distance (0037).** The IS-IS database names every member of
+the fabric from one login, and says nothing about how far away any of them is.
+Members are therefore not filed as "one hop out": distance comes from a real
+adjacency or an LLDP neighbour, or it stays unknown. With no `--depth`, a member
+at unknown distance is read, which is the whole point of 0006. With a `--depth`,
+"I do not know how far" is further than you asked for, so it is drawn from the
+roster and not dialled. This is why `--depth 1` from a fabric switch reads its
+neighbours and not two hundred switches.
+
+**The name gates bind the fabric too.** `--never-dial` and `--dial-only` are
+somebody saying which boxes are theirs to log in to, and that holds wherever a
+box sits (0034). Patterns are the dialect in
+[host name patterns](#host-name-patterns).
+
+There was a third, `--through`, which gated on the chain of devices between a
+box and the seed rather than on the box. Nobody could work out what it would
+include without replaying the crawl in their head, which is the opposite of
+what a scope flag is for. It is gone (0040).
 
 **A run cannot loop.** Every device is interned once, by system id, address,
 name and MAC; only a device that has not been read is ever dialled. A cycle in
@@ -46,11 +111,23 @@ mode - then one line per wave while it runs, then what it read:
 
 ```
 reading gx-11-s72-p1 ...
-bounds: at most 200 sessions, 4 at a time, LLDP expansion stops 2 hop(s) out
+bounds: at most 200 sessions, 4 at a time, no new sessions after 10m, the LLDP crawl stops 2 hop(s) out, dials only ??-??-s00-??*; never fw-???-???*
   wave 1: 1 to read, 1 session(s) used
-  wave 2: 14 to read, 15 session(s) used
+  [1/1] gx-11-s72-p1  read 3.2s
+  wave 2: 14 to read, 15 session(s) used, about 1m 10s
+  [ 1/15] gx-11-s00-b01  read 2.9s
+  [ 2/15] gx-11-s00-b02  unreachable 0.4s
   read 168 of 171 devices in 171 session(s)
 ```
+
+One line per device as it finishes, with its status and how long it took: a
+long sweep that says nothing for six minutes looks exactly like a hang. The
+timings are what the next wave's estimate is made of.
+
+**A run that stops early still writes its plan.** A spent `--for` budget, a
+declined wave and ctrl-C all end the same way: what was read is saved, and the
+plan carries a `run-stopped` finding saying why and how much is missing. Nothing
+is thrown away for having been interrupted.
 
 ### Output
 
@@ -71,10 +148,30 @@ a person, never as a service account.
 
 | File | For |
 |---|---|
-| `plan-all-<stamp>.html` | reading it: four layers, search, zoom and pan, click a node for detail. One file, no CDN, no fetches |
+| `plan-all-<stamp>.html` | reading it: four layers, search, zoom, pan, focus. One file, no CDN, no fetches |
 | `plan-all-<stamp>.drawio` | **changing it**: plain XML, free offline editor, stable ids so two plans diff |
 | `plan-all-<layer>-<stamp>.svg` (`--svg`) | printing and pasting into a document. Zero script |
 | `run.json` | the snapshot. Stays in the run store; `find`, `drift` and `show` read it |
+
+#### Reading a big plan in the HTML
+
+| | |
+|---|---|
+| click a device | its detail in the side panel: identity, ports, links, and why it is on the plan |
+| **double-click** a device | keep just it and what it is cabled to; everything else is hidden |
+| shift + double-click | add another device to the focus |
+| **double-click the background**, escape, or **unfocus** | show the whole plan again |
+| the zoom box | type a percentage and press enter; empty or `fit` means the whole plan. 5% to 800% |
+| ctrl/cmd + wheel, `+`, `-`, `0` | zoom; drag the background to move about |
+
+A device whose SPB area nobody knows - anything LLDP named that was never
+dialled - is drawn inside its own site's frame rather than in one of its own
+(0041). Only a known area that disagrees splits a site into two frames.
+| drag a device | move the box. Not saved anywhere, by design (0019) |
+
+`fit` means the whole plan in the pane, both ways, centred with room around it.
+Focus hides rather than dims, because at four hundred devices dimmed spaghetti
+is still spaghetti (0038).
 
 ### `--anonymize`
 
@@ -168,6 +265,22 @@ birth), status changes, software and serial changes, a port that moved, I-SID
 and service changes, and per VRF the prefixes gained and lost - by name when
 both runs kept their routes, by count otherwise.
 
+## `netmapper commands`
+
+Prints every command netmapper would send - each platform's probe, every
+labelled step, and any release block - as valid TOML, with each line marked if
+it came from your file.
+
+```bash
+netmapper commands                 # what this run would send
+netmapper commands > commands.toml # a file you can edit, then keep
+```
+
+It opens no session and reads no run. It is also how a bad `commands.toml` gets
+caught: a typo is an error here, before anybody logs in to anything.
+
+---
+
 ## `netmapper runs`
 
 The stored runs, oldest first, out of the run store (`plans/` by default).
@@ -182,6 +295,25 @@ each, and **why it is on the plan at all**, which is the evidence trail.
 | flag | what it does |
 |---|---|
 | `--run WHICH` | which stored run to read. Default `latest` |
+
+## `netmapper anonymize`
+
+A pseudonymous copy of a run that has already been taken, as a run of its own.
+Same devices, same links, same shape; no host names, addresses, MACs, serials,
+system ids, VRF names, service names or site labels. The original run stays
+where it is.
+
+| flag | what it does |
+|---|---|
+| `--run WHICH` | which stored run to copy. Default `latest` |
+| `--title TEXT`, `--out-dir DIR`, `--svg`, `--per-site` | as for `plan` |
+
+`plan --anonymize` pseudonymises as it renders, which has to be decided before
+the sweep. This does it afterwards, which is when the question usually comes up
+(0038). The mapping back to the real names is **not written anywhere**: a file
+that turns the pseudonyms back into host names, kept next to the pseudonyms, is
+the host names (0019). If anything recognisable survives the sweep, nothing is
+written and the run says what leaked.
 
 ---
 
@@ -198,15 +330,146 @@ Optional; everything has a working default. Read from `--config`, else
 | `workers` | 4 | sessions at a time |
 | `pace` | 0.0 | seconds each session waits before opening |
 | `max_sessions` | 200 | a guard against a runaway crawl. It counts sessions, not nodes |
-| `expand_hops` | 2 | how far past the seed the LLDP crawl may wander. 0 is the same as `--no-expand` |
+| `depth` | - | how far out a run may go, in hops, fabric included. `--depth` wins. `0` reads the seed only |
+| `expand_hops` | 2 | how far past the seed the LLDP crawl may wander. **0** follows no LLDP at all |
+| `scope` | - | `seed`, `fabric`, `site` or `estate`, as a default for `--scope` |
+| `confirm` | false | ask before each wave of logins. Worth leaving on in a production estate |
+| `max_time` | 0 | seconds a run may spend opening sessions. 0 is no limit |
+| `with_endpoints` | false | draw phones and printers as devices instead of counting them per port |
 | `oui_file` | - | a local IEEE OUI file, if you have one. Nothing is ever fetched |
+| `commands` | - | a [`commands.toml`](#commandstoml) somewhere other than beside this file |
 | `[[site]]` | - | `name` and `patterns`: what to call a site and which host names are in it |
+| `[roles]` | - | `switch`, `router`, `firewall`, `loadbalancer`: which host names are which, for the devices nobody logs in to |
+| `[dial]` | - | `only` and `never`: which host names this tool may log in to at all |
+
+### Host name patterns
+
+`[[site]]`, `[roles]`, `[dial]` and the three pattern flags all read the same
+dialect - the one a naming standard is written in, **not** shell globs or a
+regex:
+
+| | |
+|---|---|
+| `?` | any one character |
+| `x` | any letter |
+| `0` | any digit |
+| `*` | anything, usually the domain |
+| `\x` | a literal `x` |
+
+A pattern is matched against the whole name, against the short name, and - if it
+contains no `-`, `.` or `_` - against each segment of the name:
+
+```
+??-??-s00-??*      gx-11-s72-p1   gx-11-s72-p1.fra.example.net
+s00                any name with an s-and-two-digits segment
+*-s72-*            any name with that segment, anywhere
+*.fra.example.net  one domain
+```
+
+Anything that is not in the table is a literal, so a regex pasted in from
+elsewhere matches nothing rather than half the estate. **`x` and `0` are never
+literal**, which is the one sharp edge: `gx-11-*` also matches `ga-11-anything`,
+and `g\x-11-*` is how you say you meant the letter. This is why `[[site]]`
+patterns match slightly more than they did before 0034 - a site label on a
+group, at worst.
+
+#### `[roles]`: what a name says a box is
+
+```toml
+[roles]
+switch = ["??-??-s00-??*"]
+router = ["??-??-j00-??*", "??-??-c00-??*"]
+firewall = ["fw-???-???*"]
+loadbalancer = ["adc-???-???*"]
+```
+
+First match wins. A guess only ever fills a role that is still unknown - what a
+device said about itself always wins - and it is drawn with a **`?`** after it
+(`firewall?`) and recorded as `Source.NAME`, the weakest source there is. That
+is what makes the ring of devices around the fabric readable instead of a row of
+grey boxes, without the plan claiming a convention is a fact (0034).
+
+#### `[dial]`: who may be logged in to
+
+```toml
+[dial]
+only = ["??-??-s00-??*"]              # log in to nothing else
+never = ["fw-???-???*", "adc-???-???*"]  # whatever else says otherwise
+```
+
+`never` beats `only`. Both bind the fabric as well as the crawl. Neither changes
+what is **drawn**: a device netmapper may not dial is on the plan from what its
+neighbours said, with the pattern that kept it out named in the findings. The
+flags `--dial-only` and `--never-dial` add to these lists; nothing removes from
+them.
 
 Anything password-shaped in this file is a hard error, not a warning. There is
 no key for credentials and never will be.
 
 **Environment:** `NETMAPPER_USER`, `NETMAPPER_PASSWORD`. The password is read
 once into memory, never written anywhere, and does not appear in any `repr`.
+
+---
+
+## `commands.toml`
+
+Optional; every command has a working default. Read from `--commands`, else
+`./commands.toml`, else `~/.config/netmapper/commands.toml`, else not at all.
+Copy [commands.toml.example](../commands.toml.example), or start from
+`netmapper commands > commands.toml`.
+
+This is the one file where **what netmapper sends** is yours to change, and it
+exists because the things that make a command wrong are things this repository
+does not know: which release prints which table, what the Junos commands really
+are (ours are read off documentation, 0031), and what the next vendor answers
+to. Decision 0035 has the reasoning.
+
+```toml
+[fabric_engine.steps]
+lldp = "show lldp neighbor summary"      # one label, one command
+
+[fabric_engine.release."8.*"]
+lacp = "show lacp interface all"         # only on 8.x boxes
+
+[junos]
+probe = "show version brief"             # the command that identifies a family
+```
+
+| | |
+|---|---|
+| `[<platform>]` | `fabric_engine`, `boss`, `junos`. `probe = "..."` sets the command that makes the family name itself |
+| `[<platform>.steps]` | `label = command`, for every device of that platform |
+| `[<platform>.release."<pattern>"]` | the same, for the releases the pattern matches. First matching block wins; it sits on top of `[<platform>.steps]` |
+
+**The label is not yours to invent.** Each one feeds a particular fabric-weft
+parser, so `lldp` means "the output `show lldp neighbor` produces". A label
+netmapper does not parse is an error, not a new command: output nobody reads is
+a round trip for nothing. `netmapper commands` lists every label there is.
+
+**Every command must be a read.** It has to start with `show` or `display`, and
+may not contain `;`, `&`, a backtick, `$(` or a newline. This is checked on the
+shipped commands too. netmapper has no code that could send a configuration
+command and the session layer refuses one as well (0002) - this is the third
+lock, on the one door this file opens. What it cannot judge for you is secrecy:
+`show running-config` is read-only and prints SNMP communities and RADIUS keys
+in the clear, which is why no parser here asks for it.
+
+**Release patterns** are the [host name dialect](#host-name-patterns), matched
+against the release the box reported in its own identity command. That is why
+identity is always read first and the rest of the commands are chosen after it -
+at no extra cost, since identity was always the first command and the probe has
+already run it.
+
+**What is not configurable:** the banner words that recognise a family, the
+netmiko profile a session opens with, and the order commands run in. Identity
+goes first so the release is known; the fabric-wide tables go last. A file that
+could reorder them could break the thing release blocks are for.
+
+**A command you override is pinned.** A later version of netmapper will not
+improve it. That is the deal; delete a line to get fixes for it again.
+
+**`find`'s commands are in here too** - the ARP table and the two MAC tables it
+reads live (0022) are commands like any other, under `fabric_engine`.
 
 ---
 
@@ -225,6 +488,14 @@ you are reading.
 End devices are on no layer. There are thousands of them, and they are what
 `find` answers.
 
+**A device nobody logged in to** is drawn in a dashed box, and its one line says
+what is known about it: the class its host name suggests if `[roles]` names one
+(`firewall?`, `access switch?` - the `?` is in the legend and means the name
+said so, not the box), else the vendor from its chassis MAC, else nothing but
+the reason it is unread. The role it is given also decides which row of its
+group it sits in, so the ring around the fabric reads as routers, firewalls and
+access switches rather than as one grey row at the bottom (0034).
+
 ---
 
 ## Every finding
@@ -237,7 +508,7 @@ devices it is about, the evidence, and what to do.
 | rule | severity | when |
 |---|---|---|
 | `unread-device` | warning | a device on the plan that could not be read, saying which way it failed: no answer, refused login, or read but not understood |
-| `one-sided-lldp` | warning | one end sees a neighbour the other does not |
+| `one-sided-lldp` | info | one end sees a neighbour the other does not, **and both ends were read**. At the border of a scoped run the far end was never asked, which is not a fault (0038) |
 | `isolated-segment` | warning | a group of devices with no path to the rest |
 | `single-point-of-failure` | warning | the one device whose loss splits the network |
 | `single-link-of-failure` | warning | the one link whose loss splits the network |
@@ -271,7 +542,8 @@ devices it is about, the evidence, and what to do.
 
 | rule | severity | when |
 |---|---|---|
-| `out-of-scope` | info | devices a limit kept netmapper out of, and which limit |
+| `out-of-scope` | info | devices a limit kept netmapper out of, and which limit - a hop count, an area, a site, or the `[dial]` pattern that named them |
+| `run-stopped` | warning | the run ended before it ran out of devices: a spent `--for` budget, a declined wave, or ctrl-C. The plan is real, there is less of it |
 
 ---
 
@@ -379,60 +651,71 @@ So the cost of a box nobody described in advance is up to two extra commands,
 plus one extra login if the first guess was the wrong family. A box LLDP already
 described costs neither.
 
-`--fabric-engine-only` is unaffected and still means what it says: that run
-opens Fabric Engine sessions and no others, asks one probe, and declines
-anything else before reading it.
-
 ---
 
 ## The bundle
 
-One file, no install, for a host you cannot pip into.
+One text file, no install, for a host you cannot pip into - the same shape as
+TRuffle's and fabric-weft's bundles, because that is the delivery these hosts
+already use (0033): one file, moved to the server, run there, and the whole
+repository is on disk.
 
 ```bash
 python3 tools/make-bundle.py
 ```
 
-Writes `dist/netmapper-<version>.pyz`. Copy it over and run it:
+Writes `dist/netmapper-bundle-<version>.py`: plain ASCII, a base64 `tar.gz` of
+the git-tracked tree with a SHA-256 inside it. No zip anywhere, because a zip is
+what a mail gateway strips. On the far side:
 
 ```bash
-python3 netmapper.pyz plan gx-11-s72-p1
+python3 netmapper-bundle-<version>.py          # -> ./netmapper, or update in place
+python3 netmapper-bundle-<version>.py /srv/net # unpack or update exactly there
+python3 netmapper-bundle-<version>.py --list   # show the contents, write nothing
 ```
 
-For a host you can only reach by mail - a `.pyz` is a zip, and a zip is what a
-gateway strips:
+Run inside a folder that already holds netmapper - its git checkout included -
+it updates that copy in place; anywhere else it creates `./netmapper`. Then:
 
 ```bash
-python3 tools/make-bundle.py --mail
+cd netmapper && ./netmapper plan gx-11-s72-p1
 ```
 
-Writes `dist/netmapper-bundle-<version>.py`: the same bundle as plain ASCII
-with a SHA-256 inside it. On the far side:
+`./netmapper` is the launcher: it puts `src/` on the path, finds fabric-weft,
+and checks that this Python is 3.11 or newer before importing anything - so an
+older interpreter gets one sentence and not a traceback. There is nothing to
+install. `python3 -m netmapper` works too wherever `src/` is already on the
+path.
 
-```bash
-python3 netmapper-bundle-<version>.py
-```
+**Updating.** A newer bundle rewrites what changed, says so file by file, and
+removes files the new version dropped - but only files a bundle installed, which
+is what `.netmapper-files` in the folder records. A file a mail client reflowed
+is refused by the checksum rather than half-installed. Re-running the same
+bundle reports every file unchanged and touches nothing. An older bundle over a
+newer copy asks first.
 
-That checks the checksum, writes `netmapper.pyz` next to itself and tells you
-the next command. A directory argument puts it somewhere else
-(`python3 netmapper-bundle-<version>.py /srv/net`); `--list` shows what is
-inside and writes nothing; a file a mail client reflowed is refused rather than
-half-installed. Re-running it is safe - same contents, it says so; different
-contents, it replaces and says so.
+**What it carries:** netmapper's own git-tracked tree, all 88 files of it -
+source, launcher, tests, `docs/decisions/`, and `tools/make-bundle.py` itself,
+so a far side that is a git checkout can build the next bundle (an unpacked copy
+is not one, and says so). 283 KB of text.
 
-If you want the source on the far side, a zipapp is a zip:
-`unzip netmapper.pyz -d netmapper-src`.
+**What it does not carry.**
 
-**What the bundle carries:** netmapper and fabric-weft - parsers and session
-layer both. **Not** netmiko and paramiko, which are compiled and have to match
-the host's Python; the jump host supplies those. So `show`, `drift` and the
-renderers work from the bundle alone, and `plan` and `find` need the SSH stack
-present - if it is missing, the first dial says so and names what to install.
+| | |
+|---|---|
+| **fabric-weft** | a separate repository with a bundle of its own. Unpack `fabric-engine-parser-bundle-<version>.py` next to netmapper's folder, so `../fabric-engine-parser/src/fabric_weft` exists - or install it. netmapper parses nothing and opens no session without it (0004, 0024) |
+| **netmiko, paramiko** | compiled, and they have to match the host's Python and OpenSSL. The jump host's own. Without them `show`, `drift` and re-rendering still work; `plan` and `find` say what to install |
+| **your files** | `netmapper.toml`, `plans/`, `runs/`, `.git`, `.venv` are never packed, never overwritten and never removed |
 
-It needs Python 3.11 or newer and says so plainly on an older one. Both forms
-are built from the contents and nothing else - no build time, no host name - so
-two people building from one commit get the same bytes, and "is this the one we
-tested?" is a question `cmp` can answer.
+The unpacker looks for fabric-weft and prints which case the host is in, with
+the path it expects, so nothing has to be discovered later.
+
+It is built from the contents and nothing else - no build time, no host name, no
+owners - so two people building from one commit get the same bytes, and "is this
+the one we tested?" is a question `cmp` can answer. Two different builds may not
+share a file name: bump `__version__` in `src/netmapper/__init__.py` (and
+`pyproject.toml`, which must agree) or pass `--force`. Building needs git;
+unpacking needs Python 3.8 and the standard library, and netmapper itself 3.11.
 
 **Old ERS/BOSS gear** needs SHA-1 key exchange and `ssh-rsa` host keys, which
 paramiko 4 removed. The session layer still offers them where the library has

@@ -23,20 +23,25 @@ import argparse
 import getpass
 import socket
 import sys
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from . import anonymize as anonymizer
+from . import commands as command_file
 from . import rules
-from .collect import Dialler, Discovery, Options
+from .collect import Dialler, Discovery, spoken
 from .config import Config, ConfigError, Credentials, credentials, load
 from .dial import SessionLayerMissing, sessions
 from .drift import compare
 from .layers import LAYERS, layer_by_key
 from .layout import arrange
 from .locate import Locator
-from .model import SEVERITY_ORDER, Plan, RunInfo
+from .model import SEVERITY_ORDER, Device, Plan, RunInfo
+from .platforms import PLATFORMS, platforms
 from .render import drawio, html, svg, term
+from .scope import Options
 from .site import Placement, place, regroup
 from .store import RunStore, StoreError
 
@@ -53,7 +58,13 @@ def main(argv: list[str] | None = None, *, dialler: Dialler | None = None) -> in
     args = parser.parse_args(argv)
     try:
         return int(args.handler(args, dialler))
-    except (CliError, ConfigError, StoreError, SessionLayerMissing) as exc:
+    except (
+        CliError,
+        ConfigError,
+        command_file.CommandError,
+        StoreError,
+        SessionLayerMissing,
+    ) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     except KeyboardInterrupt:  # pragma: no cover - a person pressing ctrl-c
@@ -64,6 +75,100 @@ def main(argv: list[str] | None = None, *, dialler: Dialler | None = None) -> in
 # ----------------------------------------------------------------- the commands
 
 
+@dataclass(frozen=True)
+class Scope:
+    """One named way to answer "how far should this go", and what it means.
+
+    The flags underneath it are all still there, and still win. This exists
+    because there are a dozen of them, they interact, and somebody who wants
+    "just around here" should not have to know which three to combine (0036).
+    """
+
+    what: str
+    settings: dict[str, Any]
+
+
+SCOPES: dict[str, Scope] = {
+    "seed": Scope(
+        "one login: the seed, with its fabric and its neighbours named but not read",
+        {"max_hops": 0, "read_fabric": False},
+    ),
+    "fabric": Scope(
+        "the fabric, read properly, and no LLDP crawl at all",
+        {"expand_hops": 0},
+    ),
+    "site": Scope(
+        "the fabric and its neighbours, but only at the site the seed turns out to be at",
+        {"seed_site_only": True},
+    ),
+    "estate": Scope(
+        "as far as the hop limits allow, which is the default",
+        {},
+    ),
+}
+
+
+def _scoped(options: Options, args: argparse.Namespace) -> Options:
+    """Apply `--scope`, then let any flag the operator typed override it.
+
+    Order matters and this is the whole of it: a preset is a starting point, and
+    `--scope seed --depth 1` means depth 1. argparse cannot tell a default from
+    a typed value for a store_true, so the presets only set things no flag of
+    theirs can clash with.
+    """
+    preset = SCOPES.get(args.scope or "")
+    if preset is not None:
+        options = replace(options, **preset.settings)
+    if args.depth is not None:
+        options = replace(options, max_hops=args.depth)
+    if args.expand_hops is not None:
+        options = replace(options, expand_hops=max(0, args.expand_hops))
+    return options
+
+
+def _budget(text: str) -> float:
+    """`5m` -> 300. Bare digits are seconds."""
+    value = text.strip().lower()
+    units = {"s": 1, "m": 60, "h": 3600}
+    scale = units.get(value[-1:], 0)
+    try:
+        return float(value[:-1] if scale else value) * (scale or 1)
+    except ValueError:
+        raise CliError(f"not a length of time: {text!r} (try 90s, 5m, 1h)") from None
+
+
+def _asker() -> Callable[[int, Sequence[Device], float], bool]:
+    """Ask the terminal whether to open the next wave of sessions.
+
+    `a` is there because the question is worth asking once and then being done
+    with: somebody watching a sweep they trust should not have to answer it
+    eleven times (0036).
+    """
+    everything = False
+
+    def ask(number: int, wave: Sequence[Device], seconds: float) -> bool:
+        nonlocal everything
+        if everything or not sys.stdin.isatty():
+            return True
+        estimate = f", about {spoken(seconds)}" if seconds >= 30 else ""
+        while True:
+            print(
+                f"  wave {number}: {len(wave)} device(s) to log in to{estimate}",
+                file=sys.stderr,
+            )
+            answer = input("  [y]es / [a]ll the rest / [n]o / [l]ist them: ").strip().lower()
+            if answer in ("l", "list"):
+                for device in wave:
+                    print(f"    {device.label}", file=sys.stderr)
+                continue
+            if answer in ("a", "all"):
+                everything = True
+                return True
+            return answer in ("", "y", "yes")
+
+    return ask
+
+
 def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
     config = _config(args)
     seed = args.seed or config.seed
@@ -71,19 +176,25 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
         raise CliError("no seed: give one as an argument or put it in netmapper.toml")
 
     options = config.options(
-        expand=not args.no_expand,
-        max_hops=args.depth,
         areas=args.area,
         only_sites=args.site,
         keep_routes=args.with_routes,
-        expand_hops=args.expand_hops,
-        fabric_engine_only=args.fabric_engine_only,
+        dial_only=args.dial_only,
+        never_dial=args.never_dial,
+    )
+    options = _scoped(options, args)
+    options = replace(
+        options,
+        dry_run=args.dry_run,
+        with_endpoints=args.with_endpoints or options.with_endpoints,
+        budget_seconds=_budget(args.budget) if args.budget else options.budget_seconds,
     )
     if args.workers:
         options = replace(options, workers=args.workers)
     if args.pace:
         options = replace(options, pace=args.pace)
 
+    catalogue = _commands(args, config)
     live, who = _session(args, dialler)
     store = RunStore(args.out or config.plans)
 
@@ -101,13 +212,29 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
             "much larger than usual - see docs/REFERENCE.md, 'the verbose snapshot'",
             file=sys.stderr,
         )
+    if catalogue.source:
+        print(f"commands from {catalogue.source}", file=sys.stderr)
     print(f"reading {seed} ...", file=sys.stderr)
     print(_bounds(options), file=sys.stderr)
-    plan = Discovery(live, options=options, progress=_progress).run(seed, run)
+    discovery = Discovery(
+        live,
+        platforms=platforms(catalogue),
+        options=options,
+        progress=_progress,
+        ask=_asker() if args.confirm or config.confirm else None,
+    )
+    plan = discovery.run(seed, run)
+    if options.dry_run:
+        print(term.dial_plan(discovery.candidates, plan.findings))
+        return 0
 
     placement = place(plan.devices, config.sites)
     for device_id, site in placement.site_of.items():
         plan.devices[device_id].site = site
+    # After the sites and before the rules: a device nobody could log in to gets
+    # the role its name suggests, which is what makes the ring of switches,
+    # routers and firewalls around the fabric readable instead of grey (0034).
+    config.roles.classify(plan.devices.values())
     rules.annotate(plan)
 
     directory = store.save(plan)
@@ -144,14 +271,37 @@ def _bounds(options: Options) -> str:
     ]
     if options.pace:
         parts.append(f"{options.pace}s apart")
+    if options.budget_seconds:
+        parts.append(f"no new sessions after {spoken(options.budget_seconds)}")
+    if options.max_hops == 0:
+        # Everything below is a limit on a crawl that is not going to happen.
+        parts.append(
+            "the seed and nothing else: every fabric member and neighbour it names "
+            "is drawn, none of them is dialled"
+        )
+        return "bounds: " + ", ".join(parts)
     if options.max_hops is not None:
-        parts.append(f"nothing more than {options.max_hops} hop(s) out")
-    if not options.expand:
-        parts.append("the fabric only, no LLDP expansion")
+        parts.append(f"nothing more than {options.max_hops} hop(s) out, the fabric included")
+    if not options.expand_hops:
+        parts.append("the fabric only, no LLDP crawl")
     else:
-        parts.append(f"LLDP expansion stops {options.expand_hops} hop(s) out")
-    if options.fabric_engine_only:
-        parts.append("Fabric Engine only")
+        parts.append(f"the LLDP crawl stops {options.reach} hop(s) out")
+        # Say which of the two limits is doing the work. `--depth 3` with the
+        # default `--expand-hops 2` reads no further than `--expand-hops 2`
+        # alone, and somebody who typed the 3 deserves to be told (0036).
+        if options.max_hops is not None and options.expand_hops < options.max_hops:
+            parts.append(
+                f"--depth {options.max_hops} is not the binding limit here: "
+                f"--expand-hops {options.expand_hops} is"
+            )
+    if not options.read_fabric:
+        parts.append("the fabric's roster is read, its members are not dialled")
+    if options.seed_site_only:
+        parts.append("the seed's own site only")
+    if options.dial_rules.restricts:
+        parts.append(options.dial_rules.describe())
+    if options.dry_run:
+        return "bounds: one session - a dry run logs in to the seed and nothing else"
     return "bounds: " + ", ".join(parts)
 
 
@@ -182,6 +332,7 @@ def _find(args: argparse.Namespace, dialler: Dialler | None) -> int:
         dialler=live,
         pace=config.pace,
         resolve_names=not args.no_dns,
+        commands=_commands(args, config),
     )
     answer = locator.find(args.reference, start=args.start)
     print(term.find_answer(answer))
@@ -201,6 +352,21 @@ def _drift(args: argparse.Namespace, _dialler: Dialler | None) -> int:
     drift = compare(previous, current)
     print(term.drift_report(drift))
     return 1 if drift.changes else 0
+
+
+def _commands_view(args: argparse.Namespace, _dialler: Dialler | None) -> int:
+    """Print every command this run would send, as a `commands.toml` (0035).
+
+    The whole answer to "what does this thing actually run on my switches", and
+    the quickest way to own one command: dump it, keep the line, delete the
+    rest.
+    """
+    config = _config(args)
+    print(
+        command_file.as_toml(command_file.defaults_of(PLATFORMS), _commands(args, config)),
+        end="",
+    )
+    return 0
 
 
 def _runs(args: argparse.Namespace, _dialler: Dialler | None) -> int:
@@ -230,6 +396,45 @@ def _show(args: argparse.Namespace, _dialler: Dialler | None) -> int:
 # -------------------------------------------------------------------- artifacts
 
 
+def _anonymize(args: argparse.Namespace, _dialler: Dialler | None) -> int:
+    """Pseudonymise a run that has already been taken, and keep both.
+
+    `plan --anonymize` has to be decided before the sweep, which is the wrong
+    moment: the plan worth sharing is usually one that was taken for another
+    reason, days ago. This makes the shareable copy a run of its own - same
+    shape, same relations, no host names, addresses, serials or sites - and
+    leaves the original where it was (0038).
+
+    The mapping back is deliberately not written anywhere. A file that turns the
+    pseudonyms into the real names, kept next to the pseudonyms, is the real
+    names (0019).
+    """
+    config = _config(args)
+    store = RunStore(args.out or config.plans)
+    original = store.load(args.run)
+
+    anonymous, vault = anonymizer.anonymize(original)
+    leaks = anonymizer.leaks(anonymous, vault)
+    if leaks:
+        raise CliError(
+            "anonymising left something behind, so nothing was written:\n  " + "\n  ".join(leaks)
+        )
+    anonymous.run.run_id = store.next_run_id()
+    placement = regroup(anonymous.devices)
+    directory = store.save(anonymous)
+    written = _write_artifacts(anonymous, placement, store, args)
+
+    print(term.summary(anonymous, placement))
+    print()
+    print(f"from      run {original.run.run_id}")
+    print(f"snapshot  {directory / 'run.json'}")
+    for path in written:
+        print(f"written   {path}")
+    print()
+    print("the mapping back to the real names was not written anywhere, by design")
+    return 0
+
+
 def _write_artifacts(
     plan: Plan, placement: Placement, store: RunStore, args: argparse.Namespace
 ) -> list[Path]:
@@ -241,16 +446,11 @@ def _write_artifacts(
     two files times four SVG layers is a folder nobody opens. So `plan` writes
     the whole plan, and `--per-site` adds the per-site sets.
     """
-    shown, note = _to_show(plan, args)
-    if shown is not plan:
-        # The pseudonymous copy has new device ids and new site labels, so the
-        # placement worked out for the real plan does not fit it. Its devices
-        # carry their own (pseudonymous) site, which is what to group by.
-        placement = regroup(shown.devices)
-    written = _write_one(shown, placement, store, args, site=ALL, title=note)
+    note = " (anonymised)" if plan.run.anonymized else ""
+    written = _write_one(plan, placement, store, args, site=ALL, title=note)
     if args.per_site:
         for site in placement.sites():
-            subject, subject_placement = _only(shown, placement, site)
+            subject, subject_placement = _only(plan, placement, site)
             written.extend(
                 _write_one(subject, subject_placement, store, args, site=site, title=note)
             )
@@ -287,19 +487,6 @@ def _write_one(
             path.write_text(svg.render(plan, geometry, layer, title=heading), encoding="utf-8")
             written.append(path)
     return written
-
-
-def _to_show(plan: Plan, args: argparse.Namespace) -> tuple[Plan, str]:
-    """The plan as it will be rendered: the real one, or a swept pseudonym of it."""
-    if not args.anonymize:
-        return (plan, "")
-    anonymous, vault = anonymizer.anonymize(plan)
-    leaks = anonymizer.leaks(anonymous, vault)
-    if leaks:
-        raise CliError(
-            "anonymising left something behind, so nothing was written:\n  " + "\n  ".join(leaks)
-        )
-    return (anonymous, " (anonymised)")
 
 
 def _only(plan: Plan, placement: Placement, site: str) -> tuple[Plan, Placement]:
@@ -346,8 +533,108 @@ def _config(args: argparse.Namespace) -> Config:
     return load(args.config)
 
 
+def _commands(args: argparse.Namespace, config: Config) -> command_file.Catalogue:
+    """The commands this run will send: the defaults, with a file folded in.
+
+    Read once, before a session is opened, so a typo in the file is an error
+    before anybody logs in to anything (0035).
+    """
+    return command_file.load(
+        args.commands or config.commands,
+        known=command_file.defaults_of(PLATFORMS),
+    )
+
+
 def _credentials(args: argparse.Namespace) -> Credentials:
     return credentials(args.user, ask=not args.no_prompt)
+
+
+def _artifact_arguments(sub: argparse.ArgumentParser) -> None:
+    """Which files a verb writes, and where. The same set for `plan` and `anonymize`."""
+    sub.add_argument("--title", default="", metavar="TEXT", help="heading for the plan")
+    sub.add_argument("--out-dir", type=Path, metavar="DIR", help="write the files here instead")
+    sub.add_argument("--svg", action="store_true", help="also write one SVG per layer")
+    sub.add_argument(
+        "--per-site",
+        action="store_true",
+        help="also write one plan per site, as well as the whole one",
+    )
+
+
+def _scope_arguments(sub: argparse.ArgumentParser) -> None:
+    """How far `plan` may go, and which boxes it may log in to.
+
+    Its own function because this is the part of the command line that grew:
+    four ways of saying "no further than here" and three of saying "not that
+    box", and a run prints the lot back as its bounds before it opens a
+    session (0028, 0034).
+    """
+    sub.add_argument(
+        "--scope",
+        choices=sorted(SCOPES),
+        help="how far to go, in one word: "
+        + "; ".join(f"{name} - {preset.what}" for name, preset in sorted(SCOPES.items()))
+        + ". The flags below override whatever it sets",
+    )
+    sub.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="read the seed, then print what a real run would log in to, and stop. "
+        "One session, no files written",
+    )
+    sub.add_argument(
+        "--confirm",
+        action="store_true",
+        help="ask before each wave of logins: y for this one, a for all of them, "
+        "n to stop and keep what has been read",
+    )
+    sub.add_argument(
+        "--for",
+        dest="budget",
+        metavar="TIME",
+        help="stop starting sessions after this long: 90s, 5m, 1h",
+    )
+    sub.add_argument(
+        "--depth",
+        type=int,
+        metavar="N",
+        help="read no further than N hops out, fabric included. 0 reads the seed and "
+        "nothing else, which still names every fabric member and every neighbour",
+    )
+    sub.add_argument(
+        "--with-endpoints",
+        action="store_true",
+        help="draw the phones, printers and servers LLDP mentions as devices of their "
+        "own, instead of counting them on the port they were seen on",
+    )
+    sub.add_argument(
+        "--dial-only",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="log in only to host names matching this (repeatable; adds to [dial] only)",
+    )
+    sub.add_argument(
+        "--never-dial",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="never log in to host names matching this (repeatable; adds to [dial] never)",
+    )
+    sub.add_argument(
+        "--expand-hops",
+        type=int,
+        metavar="N",
+        help="how far past the seed the LLDP crawl may wander (default 2; the fabric is never cut)",
+    )
+    sub.add_argument(
+        "--area", action="append", default=[], metavar="AREA", help="only read this SPB area"
+    )
+    sub.add_argument(
+        "--site", action="append", default=[], metavar="SITE", help="only read this site"
+    )
+    sub.add_argument("--workers", type=int, metavar="N", help="sessions at a time (default 4)")
+    sub.add_argument("--pace", type=float, metavar="SECONDS", help="wait before each session")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -364,6 +651,12 @@ def _parser() -> argparse.ArgumentParser:
     def common(sub: argparse.ArgumentParser) -> None:
         sub.add_argument("--config", metavar="FILE", help="a netmapper.toml to read")
         sub.add_argument("--out", metavar="DIR", help="where runs are kept")
+        sub.add_argument(
+            "--commands",
+            metavar="FILE",
+            help="a commands.toml to read: what to send to each platform (default "
+            "./commands.toml, else ~/.config/netmapper/commands.toml, else the built-in)",
+        )
 
     def login(sub: argparse.ArgumentParser) -> None:
         sub.add_argument("--user", default="", metavar="NAME", help="who to log in as")
@@ -377,47 +670,13 @@ def _parser() -> argparse.ArgumentParser:
     common(plan)
     login(plan)
     plan.add_argument("seed", nargs="?", default="", help="the switch to start from")
-    plan.add_argument("--title", default="", metavar="TEXT", help="heading for the plan")
-    plan.add_argument("--out-dir", type=Path, metavar="DIR", help="write the files here instead")
-    plan.add_argument("--svg", action="store_true", help="also write one SVG per layer")
-    plan.add_argument(
-        "--per-site",
-        action="store_true",
-        help="also write one plan per site, as well as the whole one",
-    )
-    plan.add_argument(
-        "--anonymize",
-        action="store_true",
-        help="render pseudonyms: no host names, addresses or serials (decision 0019)",
-    )
+    _artifact_arguments(plan)
     plan.add_argument(
         "--with-routes",
         action="store_true",
         help="keep every VRF's prefixes in the snapshot - a much larger file (decision 0027)",
     )
-    plan.add_argument("--depth", type=int, metavar="N", help="read no further than N hops out")
-    plan.add_argument(
-        "--expand-hops",
-        type=int,
-        metavar="N",
-        help="how far past the seed the LLDP crawl may wander (default 2; the fabric is never cut)",
-    )
-    plan.add_argument(
-        "--fabric-engine-only",
-        action="store_true",
-        help="dial Fabric Engine switches and nothing else - the family netmapper is sure of",
-    )
-    plan.add_argument(
-        "--area", action="append", default=[], metavar="AREA", help="only read this SPB area"
-    )
-    plan.add_argument(
-        "--site", action="append", default=[], metavar="SITE", help="only read this site"
-    )
-    plan.add_argument(
-        "--no-expand", action="store_true", help="read the fabric only, follow no LLDP"
-    )
-    plan.add_argument("--workers", type=int, metavar="N", help="sessions at a time (default 4)")
-    plan.add_argument("--pace", type=float, metavar="SECONDS", help="wait before each session")
+    _scope_arguments(plan)
     plan.set_defaults(handler=_plan)
 
     find = commands.add_parser("find", help="which switch and port an end device is on")
@@ -439,6 +698,20 @@ def _parser() -> argparse.ArgumentParser:
     common(runs)
     runs.set_defaults(handler=_runs)
 
+    catalogue = commands.add_parser(
+        "commands", help="print every command netmapper would send, as a commands.toml"
+    )
+    common(catalogue)
+    catalogue.set_defaults(handler=_commands_view)
+
+    anonymous = commands.add_parser(
+        "anonymize", help="a pseudonymous copy of a stored run, safe to share"
+    )
+    common(anonymous)
+    anonymous.add_argument("--run", default="latest", help="which stored run to copy")
+    _artifact_arguments(anonymous)
+    anonymous.set_defaults(handler=_anonymize)
+
     show = commands.add_parser("show", help="a stored run, or one device in it")
     common(show)
     show.add_argument("device", nargs="?", default="", help="name, address or id")
@@ -448,9 +721,4 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def layer_names() -> list[str]:
-    """Kept for `--layer` style arguments and for `layer_by_key`'s error message."""
-    return [layer.key for layer in LAYERS]
-
-
-__all__ = ["CliError", "layer_by_key", "layer_names", "main"]
+__all__ = ["CliError", "layer_by_key", "main"]

@@ -172,6 +172,15 @@ class Locator:
         host = _host_of(device)
         if not host:
             return _Hit(note="no address or name to dial")
+        if device.platform and device.platform != FABRIC_ENGINE:
+            # These are Fabric Engine commands - `show i-sid mac-address-entry`
+            # is not a thing anywhere else - and the fabric will happily point a
+            # find at a box of another family. Say so rather than opening a
+            # session to send it commands it does not have (0038).
+            return _Hit(
+                note=f"{device.label} is {device.platform}, and find only knows how to "
+                "ask Fabric Engine"
+            )
         if self.pace:
             time.sleep(self.pace)
         try:
@@ -202,9 +211,9 @@ class Locator:
         """`(label, command)` for the volatile tables, as configured (0035).
 
         Fabric Engine's catalogue, because these are Fabric Engine commands:
-        `show i-sid mac-address-entry` is not a thing on anything else. A find
-        asks whatever device the fabric pointed it at, which is a gap worth
-        knowing about and is not this change's to close.
+        `show i-sid mac-address-entry` is not a thing on anything else. A device
+        of another family is not asked at all (`_ask`) - the gap is real and it
+        is now a sentence on the answer instead of three failed commands.
         """
         return [
             (label, self.commands.command(FABRIC_ENGINE, FABRIC_ENGINE_COMMANDS, label))

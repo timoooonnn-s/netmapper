@@ -26,3 +26,11 @@ They feed `netmapper find` (0008), not the map.
 
 A map that stays readable at 150+ nodes, and the end-device data put where it is
 actually useful.
+
+---
+
+**Enforced by [0038](0038-a-plan-of-four-hundred-has-to-be-readable.md).** This
+said end devices are on no layer; the renderer was drawing every LLDP-speaking
+phone and printer as a node anyway, which is most of the boxes on an estate
+plan. They are now a count on the port they were seen on, and nothing else.
+`--with-endpoints` restores the old behaviour for a run.

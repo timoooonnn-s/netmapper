@@ -108,6 +108,28 @@ refused, which lands as a note on the answer rather than anything worse, so
 question is a change to `locate`, not to this, and it wants your word on whether
 finding a MAC on a non-fabric switch is something you actually do.
 
+## 5. The first run in your estate said more about the tool than the network
+
+Answered in code, listed here because it is worth knowing what changed about a
+tool you have already run once (0036, 0037, 0038):
+
+- `--depth 3` was doing nothing. The crawl stops at whichever of `--depth` and
+  `--expand-hops` is tighter; with the default `--expand-hops 2`, a `--depth` of
+  2 or more changed nothing at all. The bounds line now names the binding limit.
+- `--depth 1` read two hundred switches because fabric members were filed as
+  one hop out for having been named in the roster. `--depth` now binds the
+  fabric; a member at unknown distance is drawn, not dialled.
+- The plan drew two hundred groups of one box, because any host name without a
+  site prefix in it was taken to be its own site. Start a run with
+  `netmapper plan <seed> --dry-run` now: one login, and it prints what it would
+  do next.
+
+**What I would still like from you:** the output of `show isis adjacencies`
+from one of the switches where the uptime parse failed. I fixed what the error
+message implied (`7d 15:39:06`, and an interface with a space in its name), and
+the fix is tested against both - but I inferred the row's shape from a quoted
+error rather than from a capture, and I would rather be sure.
+
 ## In flight
 
 - **BOSS/ERS and Junos are written** (0031), from the captures in your other

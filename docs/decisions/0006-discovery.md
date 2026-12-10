@@ -35,3 +35,12 @@ One login to one switch gives the full fabric inventory before any crawling
 happens, which is what "quick overview in case of an issue" actually needs.
 
 A network with no SPB degrades to stage 2 and 3, i.e. an ordinary LLDP crawl.
+
+---
+
+**Amended by [0037](0037-a-roster-is-not-a-distance.md).** The roster still
+names every member from one login, and that is still what stage 1 is for. What
+it no longer does is give those members a hop count: being in the database says
+nothing about distance, and treating it as "one hop out" meant `--depth 1` read
+a whole fabric. Members are exempt from `--expand-hops`, which bounds the LLDP
+crawl; they are not exempt from `--depth`.

@@ -14,8 +14,9 @@ import pytest
 from conftest import Estate
 
 from netmapper.collect import Discovery
-from netmapper.locate import Locator
+from netmapper.locate import Answer, Locator
 from netmapper.model import Device, Plan, RunInfo, Status
+from netmapper.platforms.base import Runner
 
 LAB = {
     "10.99.0.11": "fe-9.4-gns3-lab6-fe-01",
@@ -184,3 +185,24 @@ def test_an_isid_entry_that_points_elsewhere_names_the_node_it_points_at(
     sighting = answer.sightings[0]
     assert sighting.via_tunnel == "node-b"
     assert not sighting.learned_locally
+
+
+def test_find_says_so_instead_of_sending_voss_commands_elsewhere() -> None:
+    """The fabric will point a find at a BOSS or a Junos box, and
+    `show i-sid mac-address-entry` is not a thing on either. One sentence on
+    the answer beats three failed commands and a session (0038).
+    """
+    empty = Plan(run=RunInfo(run_id="r", started="", seed=""), devices={}, links=[])
+    locator = Locator(plan=empty, dialler=_NeverDials())
+    hit = locator._ask(Device(id="j1", name="rtr-01", platform="junos"), Answer(reference="x"))
+    assert "find only knows how to ask Fabric Engine" in hit.note
+
+
+class _NeverDials:
+    """A dialler that fails the test if anything tries to open a session."""
+
+    def open(self, host: str, *, device_type: str = "") -> Runner:  # pragma: no cover
+        raise AssertionError(f"find must not open a session to {host}")
+
+    def reachable(self, host: str) -> bool:  # pragma: no cover - not reached
+        return True

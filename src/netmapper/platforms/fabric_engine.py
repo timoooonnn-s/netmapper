@@ -29,14 +29,22 @@ fabric, so discovery knows where it is going before it crawls anywhere (0006).
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Sequence
-from typing import Any, TypeVar
+from collections.abc import Iterable, Sequence
 
 import fabric_weft as weft
 
 from ..commands import Catalogue, Defaults
 from ..model import Bundle, Device, Port, Role, Route, Service, Source, Status, Vrf, normalize_mac
-from .base import Claim, Collected, FabricMember, Runner, collect_steps
+from .base import (
+    Claim,
+    Collected,
+    FabricMember,
+    Runner,
+    collect_steps,
+    note_skipped,
+    records,
+    uptime_word,
+)
 
 KEY = "fabric_engine"
 VENDOR = "Extreme Networks"
@@ -111,8 +119,6 @@ AFTER_IDENTITY = ("ports", "neighbours", "fabric", "routing")
 
 DIGITS = re.compile(r"(\d+)")
 
-RecordT = TypeVar("RecordT")
-Parse = Callable[[str], "weft.ParseResult[RecordT]"]
 
 
 def port_key(name: str) -> tuple[object, ...]:
@@ -165,7 +171,7 @@ class FabricEngine:
         self._identity(device, output)
         ports = self._ports(device, output)
         bundles = self._bundles(device, output)
-        isids = _records(device, output, "isids", weft.parse_isids)
+        isids = records(device, output, "isids", weft.parse_isids)
         routes = self._routing(runner, device, output, keep_routes=keep_routes)
 
         device.ports = ports
@@ -189,13 +195,13 @@ class FabricEngine:
         release in here is what `commands.toml` matches a release block against
         (0035).
         """
-        for info in _records(device, output, "sys_info", weft.parse_sys_info):
+        for info in records(device, output, "sys_info", weft.parse_sys_info):
             device.name = device.name or info.sys_name
             device.description = info.description
             device.model = info.model or info.chassis
             device.release = info.release or ""
             device.serial = info.serial_number or ""
-            device.uptime = _uptime(info.uptime)
+            device.uptime = uptime_word(info.uptime)
             device.base_mac = normalize_mac(info.base_mac)
 
     def _identity(self, device: Device, output: dict[str, str]) -> None:
@@ -205,7 +211,7 @@ class FabricEngine:
         pick these commands - so this is the half that comes from `show isis`
         and friends.
         """
-        for settings in _records(device, output, "isis", weft.parse_isis_settings):
+        for settings in records(device, output, "isis", weft.parse_isis_settings):
             device.system_id = settings.system_id
             device.name = device.name or (settings.router_name or "")
             # A CLIP is the address the fabric itself routes to this node, so it
@@ -213,7 +219,7 @@ class FabricEngine:
             # name. Kept as an address of this box either way (`_addresses`).
             device.mgmt_address = device.mgmt_address or (settings.ip_source_address or "")
 
-        for instance in _records(device, output, "spbm", weft.parse_spbm_instances):
+        for instance in records(device, output, "spbm", weft.parse_spbm_instances):
             device.nickname = device.nickname or (instance.nickname or "")
 
         device.area = _area(device, output)
@@ -224,7 +230,7 @@ class FabricEngine:
     def _ports(self, device: Device, output: dict[str, str]) -> list[Port]:
         ports: dict[str, Port] = {}
 
-        for named in _records(device, output, "port_names", weft.parse_port_names):
+        for named in records(device, output, "port_names", weft.parse_port_names):
             ports[named.port] = Port(
                 name=named.port,
                 description=named.name or "",  # what the operator called it
@@ -233,14 +239,14 @@ class FabricEngine:
                 speed_mbps=named.speed_mbps or None,
             )
 
-        for interface in _records(device, output, "port_interfaces", weft.parse_port_interfaces):
+        for interface in records(device, output, "port_interfaces", weft.parse_port_interfaces):
             port = ports.setdefault(interface.port, Port(name=interface.port))
             port.admin_up = interface.admin_up
             port.oper_up = interface.oper_up
             port.mac = normalize_mac(interface.mac)
             port.description = port.description or interface.description
 
-        for mlt in _records(device, output, "mlt", weft.parse_mlts):
+        for mlt in records(device, output, "mlt", weft.parse_mlts):
             for member in mlt.members:
                 ports.setdefault(member, Port(name=member)).mlt_id = mlt.mlt_id
 
@@ -248,7 +254,7 @@ class FabricEngine:
 
     def _bundles(self, device: Device, output: dict[str, str]) -> list[Bundle]:
         smlt_ids = {
-            record.mlt_id for record in _records(device, output, "smlt", weft.parse_smlt_mlts)
+            record.mlt_id for record in records(device, output, "smlt", weft.parse_smlt_mlts)
         }
         return [
             Bundle(
@@ -259,7 +265,7 @@ class FabricEngine:
                 lacp_up=mlt.lacp_oper_up,
             )
             for mlt in sorted(
-                _records(device, output, "mlt", weft.parse_mlts), key=lambda m: m.mlt_id
+                records(device, output, "mlt", weft.parse_mlts), key=lambda m: m.mlt_id
             )
         ]
 
@@ -284,10 +290,10 @@ class FabricEngine:
         order of magnitude.
         """
         by_vrf: dict[str, list[weft.IpRoute]] = {}
-        for route in _records(device, output, "routes", weft.parse_ip_routes):
+        for route in records(device, output, "routes", weft.parse_ip_routes):
             by_vrf.setdefault(route.vrf or GRT, []).append(route)
 
-        instances = _records(device, output, "vrfs", weft.parse_vrfs)
+        instances = records(device, output, "vrfs", weft.parse_vrfs)
         for instance in instances:
             if instance.name in NOT_A_VRF:
                 continue
@@ -298,7 +304,7 @@ class FabricEngine:
                 device.problems.append(f"{command}: {exc}")
                 continue
             result = weft.parse_ip_routes(text, command=command)
-            _note_skipped(device, result)
+            note_skipped(device, result)
             by_vrf.setdefault(instance.name, []).extend(result.records)
 
         named = [instance.name for instance in instances if instance.name != "MgmtRouter"]
@@ -330,7 +336,7 @@ class FabricEngine:
 
     def _isis_claims(self, device: Device, output: dict[str, str]) -> list[Claim]:
         """The strongest links there are: both ends are in the fabric's database."""
-        in_spbm = bool(_records(device, output, "spbm", weft.parse_spbm_instances))
+        in_spbm = bool(records(device, output, "spbm", weft.parse_spbm_instances))
         tags = ("spbm",) if in_spbm else ()
         return [
             Claim(
@@ -342,7 +348,7 @@ class FabricEngine:
                 tags=tags,
                 speed_mbps=_speed_of(device, adjacency.port),
             )
-            for adjacency in _records(device, output, "adjacencies", weft.parse_isis_adjacencies)
+            for adjacency in records(device, output, "adjacencies", weft.parse_isis_adjacencies)
         ]
 
     def _lldp_claims(self, device: Device, output: dict[str, str]) -> list[Claim]:
@@ -359,7 +365,7 @@ class FabricEngine:
                 remote_capabilities=neighbour.system_capabilities or "",
                 speed_mbps=_speed_of(device, neighbour.local_port),
             )
-            for neighbour in _records(device, output, "lldp", weft.parse_lldp_neighbors)
+            for neighbour in records(device, output, "lldp", weft.parse_lldp_neighbors)
         ]
 
     def _vist_claims(self, device: Device, output: dict[str, str]) -> list[Claim]:
@@ -368,10 +374,10 @@ class FabricEngine:
         """
         claims = [
             Claim(source=Source.VIST, remote_address=ist.peer_ip, tags=("vist",))
-            for ist in _records(device, output, "vist", weft.parse_virtual_ist)
+            for ist in records(device, output, "vist", weft.parse_virtual_ist)
             if ist.peer_ip
         ]
-        for instance in _records(device, output, "spbm", weft.parse_spbm_instances):
+        for instance in records(device, output, "spbm", weft.parse_spbm_instances):
             peer = instance.smlt_peer_system_id or ""
             if peer and normalize_mac(peer) != ZERO_MAC:
                 claims.append(
@@ -398,7 +404,7 @@ class FabricEngine:
         if text is None:
             return claims
         result = weft.parse_lacp_aggregators(text, command="show lacp interface")
-        _note_skipped(device, result)
+        note_skipped(device, result)
         for aggregator in result.records:
             partner = normalize_mac(aggregator.partner_system_id)
             if not partner or partner == ZERO_MAC:
@@ -457,14 +463,14 @@ class FabricEngine:
         LSDB only fills in members that have no nickname advertised yet.
         """
         members: dict[str, FabricMember] = {}
-        for nickname in _records(device, output, "nicknames", weft.parse_spbm_nicknames):
+        for nickname in records(device, output, "nicknames", weft.parse_spbm_nicknames):
             members[nickname.system_id] = FabricMember(
                 system_id=nickname.system_id,
                 host_name=_real(nickname.host_name),
                 nickname=_real(nickname.nickname),
                 area=_area_name(nickname.area_name),
             )
-        for lsp in _records(device, output, "lsdb", weft.parse_isis_lsdb):
+        for lsp in records(device, output, "lsdb", weft.parse_isis_lsdb):
             if lsp.system_id in members:
                 continue
             members[lsp.system_id] = FabricMember(
@@ -478,29 +484,8 @@ class FabricEngine:
 # ----------------------------------------------------------------------- helpers
 
 
-def _records(
-    device: Device, output: dict[str, str], label: str, parse: Parse[RecordT]
-) -> tuple[RecordT, ...]:
-    """Parse one step's output, noting on the device anything unreadable in it."""
-    text = output.get(label)
-    if text is None:  # the command itself failed; collect_steps already said so
-        return ()
-    result = parse(text)
-    _note_skipped(device, result)
-    return result.records
 
 
-def _note_skipped(device: Device, result: weft.ParseResult[Any]) -> None:
-    """Record lines the parser could not read - but not an empty table.
-
-    fabric-weft reports a missing table as a skipped line with no text. On a
-    switch with no MLT and no vIST that is the honest answer, not a problem, and
-    a plan full of "no MLT table" is a plan nobody reads (0005 cuts the other
-    way here: a gap is drawn, an absence is not a gap).
-    """
-    for skipped in result.skipped:
-        if skipped.line.strip():
-            device.problems.append(f"{result.command}: {skipped.reason}: {skipped.line.strip()}")
 
 
 def _real(value: str | None) -> str:
@@ -521,12 +506,12 @@ def _area(device: Device, output: dict[str, str]) -> str:
     relation to an area, so grouping by them would put every node in a group
     called "home" and tell nobody anything.
     """
-    for nickname in _records(device, output, "nicknames", weft.parse_spbm_nicknames):
+    for nickname in records(device, output, "nicknames", weft.parse_spbm_nicknames):
         if nickname.system_id == device.system_id:
             name = _area_name(nickname.area_name)
             if name:
                 return name
-    for settings in _records(device, output, "isis", weft.parse_isis_settings):
+    for settings in records(device, output, "isis", weft.parse_isis_settings):
         name = _area_name(settings.dynamically_learned_area)
         if name:
             return name
@@ -540,11 +525,11 @@ def _addresses(device: Device, output: dict[str, str]) -> None:
     interface faces us - neither is the CLIP - so the whole set is kept.
     """
     found: dict[str, None] = {}
-    for settings in _records(device, output, "isis", weft.parse_isis_settings):
+    for settings in records(device, output, "isis", weft.parse_isis_settings):
         for address in (settings.ip_source_address, settings.inband_mgmt_clip_ip):
             if address and address.strip():
                 found.setdefault(address.strip(), None)
-    for interface in _records(device, output, "ip_interfaces", weft.parse_ip_interfaces):
+    for interface in records(device, output, "ip_interfaces", weft.parse_ip_interfaces):
         if interface.ip_address:
             found.setdefault(interface.ip_address, None)
     device.other_addresses = tuple(
@@ -557,14 +542,6 @@ def _speed_of(device: Device, port: str | None) -> int | None:
     return found.speed_mbps if found else None
 
 
-def _uptime(uptime: Any) -> str:
-    """`show sys-info` gives a timedelta; the inventory layer wants a short word."""
-    seconds = int(getattr(uptime, "total_seconds", lambda: 0)())
-    if seconds <= 0:
-        return ""
-    days, rest = divmod(seconds, 86400)
-    hours, minutes = divmod(rest // 60, 60)
-    return f"{days}d {hours:02d}h{minutes:02d}" if days else f"{hours:02d}h{minutes:02d}"
 
 
 def _vrf(name: str, routes: Sequence[weft.IpRoute], *, keep_routes: bool = False) -> Vrf:

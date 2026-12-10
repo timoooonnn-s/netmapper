@@ -20,7 +20,6 @@ from xml.etree import ElementTree
 import pytest
 
 from netmapper import layers
-from netmapper.cli import layer_names
 from netmapper.drift import Change, Drift
 from netmapper.layers import LAYERS, Layer
 from netmapper.layout import Geometry, arrange, link_ends
@@ -502,6 +501,5 @@ def test_a_speed_reads_the_way_an_engineer_says_it() -> None:
 
 
 def test_every_layer_has_a_name_and_can_be_found_by_its_key() -> None:
-    assert [layer.key for layer in LAYERS] == layer_names()
     for layer in LAYERS:
         assert layers.layer_by_key(layer.key) is layer

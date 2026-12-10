@@ -138,33 +138,30 @@ class Config:
     def options(
         self,
         *,
-        expand: bool = True,
-        max_hops: int | None = None,
         areas: Sequence[str] = (),
         only_sites: Sequence[str] = (),
         keep_routes: bool = False,
-        expand_hops: int | None = None,
-        fabric_engine_only: bool = False,
         dial_only: Sequence[str] = (),
         never_dial: Sequence[str] = (),
         through: Sequence[str] = (),
     ) -> Options:
-        """The discovery options for one run: the file's settings plus its scope.
+        """The discovery options for one run, as this file sets them.
 
-        A flag that was not given is `None` and leaves the file's value alone.
-        The two name lists are the exception and add up: a `--never-dial` on the
-        command line is one more name nobody logs in to, never one fewer (0034).
+        What the command line asked for is layered on top of this by `cli`, not
+        here: the file is the estate's defaults and the flags are this run's,
+        and keeping the two apart is what stops a flag that was not typed from
+        quietly overwriting a setting that was. The two name lists are the
+        exception and add up: a `--never-dial` on the command line is one more
+        name nobody logs in to, never one fewer (0034).
         """
         return Options(
             workers=max(1, self.workers),
             pace=max(0.0, self.pace),
             max_sessions=max(1, self.max_sessions),
-            expand_hops=max(0, self.expand_hops if expand_hops is None else expand_hops),
-            fabric_engine_only=fabric_engine_only,
-            expand=expand,
+            expand_hops=max(0, self.expand_hops),
             oui_file=self.oui_file,
             keep_routes=keep_routes,
-            max_hops=self.depth if max_hops is None else max_hops,
+            max_hops=self.depth,
             dial_rules=_with_flags(self.dial, only=dial_only, never=never_dial, through=through),
             areas=tuple(areas),
             sites=tuple(only_sites),

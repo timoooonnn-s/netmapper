@@ -136,8 +136,6 @@ error rather than from a capture, and I would rather be sure.
   repositories and from vendor documentation, under 0010's rule that
   doc-derived output is labelled as such. They are on the `boss-and-junos`
   branch, not on `main`, waiting on fabric-weft's PR ahead of them.
-  `--fabric-engine-only` still gives you a run that touches only the family we
-  are sure of (0028).
 
 ---
 
@@ -175,8 +173,7 @@ Small, and listed only so nothing was changed quietly.
   box whose family we guessed wrong costs a second login: exactly one, counted
   against the same 200-session budget, and a run with no room left says so
   rather than quietly overrunning. Never guessed from a host name - a naming
-  convention is somebody's habit, not evidence. `--fabric-engine-only` is
-  unchanged and still opens Fabric Engine sessions and nothing else.
+  convention is somebody's habit, not evidence.
 - **Old ERS gear: the pin belongs to the host, not to netmapper** (0030). I read
   what switch-migrator does - it appends the SHA-1 key exchanges, CBC ciphers
   and `ssh-rsa`/`ssh-dss` host keys to the *end* of paramiko's preference lists,

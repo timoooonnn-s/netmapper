@@ -50,8 +50,7 @@ from .model import (
 from .names import DialRules, RoleRules
 from .platforms import PLATFORMS
 from .platforms.base import Claim, Collected, FabricMember, Platform, Runner
-from .platforms.fabric_engine import KEY as FABRIC_ENGINE
-from .site import SiteRules
+from .site import UNNAMED, SiteRules
 
 # LLDP capabilities worth a login attempt: a bridge or a router. The strings are
 # what VOSS prints - `Br / Rt`, `Br / Br` - lower-cased and split on non-letters.
@@ -140,7 +139,6 @@ class Options:
     # thousand members costs nothing to know about, and logging in to a thousand
     # boxes is a different matter (0028).
     max_sessions: int = 200
-    expand: bool = True  # follow LLDP beyond the fabric
     # How far past the seed the LLDP crawl may wander, in hops. The fabric is
     # not subject to it: its members are named by the roster from one login, so
     # reading all of them is bounded and known in advance (0006). Everything
@@ -151,7 +149,6 @@ class Options:
     # (0011). A device LLDP calls something else is never dialled; one that
     # turns out to be something else is left after the banner, before any
     # command runs (0028).
-    fabric_engine_only: bool = False
     oui_file: str | None = None  # a local IEEE file, if one is configured (0005)
     # Keep every VRF's prefixes rather than a count (0027). Off, because it
     # is the one option that changes the size of an artifact by an order of
@@ -374,8 +371,11 @@ class Discovery:
         # clock halfway through it.
         self._began = 0.0
         self._seconds: list[float] = []  # how long each session took, in order
-        self._done = 0  # sessions finished, for the per-device progress line
-        self._expected = 0  # sessions in flight plus finished, for the same
+        # Counted per wave, not per run: a wrong profile costs a second login
+        # inside a worker (0032), and a cumulative counter that a worker can
+        # push past its own total prints `[5/4]`.
+        self._done = 0  # devices finished in this wave
+        self._wave_size = 0  # devices in this wave
         self.candidates: list[Candidate] = []  # what a dry run would do next
         self.stopped = ""  # why the run ended early, if it did
 
@@ -423,7 +423,7 @@ class Discovery:
             if not self._agreed(number, wave):
                 return
             self.sessions += len(wave)
-            self._expected = self.sessions
+            self._wave_size, self._done = len(wave), 0
             self._say(
                 f"wave {number}: {len(wave)} to read, {self.sessions} session(s) used"
                 f"{self._estimate(len(wave))}"
@@ -434,9 +434,11 @@ class Discovery:
             except KeyboardInterrupt:
                 self._stop("it was interrupted", f"wave {number} was interrupted")
                 return
+            if self.stopped:  # `_absorb` can end a run: see `_narrow_to_seed_site`
+                return
             if self._out_of_time():
                 self._stop(
-                    f"its {_duration(self.options.budget_seconds)} time budget ran out",
+                    f"its {spoken(self.options.budget_seconds)} time budget ran out",
                     "the time budget ran out",
                 )
                 return
@@ -499,7 +501,7 @@ class Discovery:
 
     def _estimate(self, sessions: int) -> str:
         seconds = self._seconds_for(sessions)
-        return f", about {_duration(seconds)}" if seconds >= 30 else ""
+        return f", about {spoken(seconds)}" if seconds >= 30 else ""
 
     def _findings(self) -> list[Finding]:
         return [*self._stopped_findings(), *self._scope_findings()]
@@ -548,6 +550,9 @@ class Discovery:
         estimate is made of, and what the progress line reports.
         """
         if self._out_of_time():
+            # Not a session, so not timed and not announced: a device the
+            # budget never reached is a scope note, not a line claiming it was
+            # read in 0.0s.
             self._note_scope("the time budget ran out before its turn", device)
             return None
         began = time.monotonic()
@@ -565,10 +570,10 @@ class Discovery:
         with self._lock:
             self._seconds.append(seconds)
             self._done += 1
-            width = len(str(self._expected))
+            width = len(str(self._wave_size))
             self._say(
-                f"[{self._done:>{width}}/{self._expected}] {device.label}  "
-                f"{device.status} {seconds:.1f}s"
+                f"[{min(self._done, self._wave_size):>{width}}/{self._wave_size}] "
+                f"{device.label}  {device.status} {seconds:.1f}s"
             )
 
     def _session(self, device: Device) -> Collected | None:
@@ -579,12 +584,6 @@ class Discovery:
         deep = not self.roster  # the fabric-wide tables, until one session gives them
         try:
             platform = self._identify(runner, device, opened_as)
-            if self.options.fabric_engine_only and (
-                platform is None or platform.key != FABRIC_ENGINE
-            ):
-                what = platform.key if platform is not None else "not a platform we know"
-                self._note_scope(f"it is {what}, and this run reads Fabric Engine only", device)
-                return None
             if platform is None:
                 device.status = Status.FAILED
                 return None
@@ -613,12 +612,7 @@ class Discovery:
         Guessing from an address or a host name is deliberately not here. A
         naming convention is somebody's habit, and a wrong profile costs a
         second login to find out (0032).
-
-        `--fabric-engine-only` short-circuits all of it: that run opens Fabric
-        Engine sessions and no others, whatever a neighbour said (0028).
         """
-        if self.options.fabric_engine_only:
-            return self._fabric_engine()
         if device.platform:
             for platform in self.platforms:
                 if platform.key == device.platform:
@@ -627,13 +621,6 @@ class Discovery:
             for platform in self.platforms:
                 if platform.identifies(device.description):
                     return platform
-        return self.platforms[0]
-
-    def _fabric_engine(self) -> Platform:
-        """The Fabric Engine platform, or the first one a test handed us."""
-        for platform in self.platforms:
-            if platform.key == FABRIC_ENGINE:
-                return platform
         return self.platforms[0]
 
     def _reopen(self, device: Device, platform: Platform, old: Runner) -> Runner | None:
@@ -703,13 +690,7 @@ class Discovery:
         A probe's answer is offered to every platform, not just the one whose
         probe it is: an ERS introduces itself in `show sys-info` as well.
         """
-        # In Fabric Engine-only mode the box is read as Fabric Engine or not at
-        # all, so the other families' probes would be two round trips spent on
-        # a device this run is going to decline anyway.
-        order = [opened_as]
-        if not self.options.fabric_engine_only:
-            order += [platform for platform in self.platforms if platform is not opened_as]
-
+        order = [opened_as, *(p for p in self.platforms if p is not opened_as)]
         asked: list[str] = []
         for platform in order:
             if platform.probe in asked:
@@ -734,10 +715,22 @@ class Discovery:
         It cannot be a flag value because a site comes from a name and the seed
         is usually an address: nobody knows which site this is until the box has
         said what it is called.
+
+        If its name does not place it, the run stops. "Unplaced" is a bucket for
+        everything whose name says nothing, not a site: scoping to it would mean
+        reading every box in the estate that happens to be named oddly, which is
+        not what anybody asking for one site meant (0039).
         """
         if not self.options.seed_site_only or self.options.sites:
             return
         site = self.options.site_rules.resolve(seed)
+        if site == UNNAMED:
+            self._stop(
+                "the seed's name does not place it at a site",
+                f"{seed.label} is not at any site this configuration knows. Name it with "
+                "[[site]] in netmapper.toml, or say which one with --site",
+            )
+            return
         self.options.sites = (site,)
         self._say(f"the seed is at {site}; this run stays there")
 
@@ -899,9 +892,16 @@ class Discovery:
 
         A fabric member is ours by definition (0006), subject to `--depth` like
         everything else (0037). Anything else needs LLDP to have called it a
-        bridge or a router, and expansion to be on.
+        bridge or a router.
+
+        How far the crawl goes is **not** decided here, deliberately. There used
+        to be a boolean as well as a hop count, and a device the boolean stopped
+        was dropped here without a word - no out-of-scope finding, nothing on
+        the plan, which is exactly what 0012 says must not happen. There is one
+        limit now, `--expand-hops`, and it is enforced where every other limit
+        is enforced, by the gate that writes down what it refused (0039).
         """
-        if not (device.system_id in self.roster or (self.options.expand and self._gear(device))):
+        if device.system_id not in self.roster and not self._gear(device):
             return False
         return self._in_scope(device)
 
@@ -963,12 +963,9 @@ class Discovery:
         if device.system_id in self.roster:
             return ""
         if hops > options.reach:
+            if not options.reach:
+                return "this run follows no LLDP past the seed"
             return f"it is {options.reach} hop(s) past the seed, outside the fabric"
-        if options.fabric_engine_only and not self._looks_fabric_engine(device):
-            return (
-                "LLDP does not call it a Fabric Engine switch, and this run "
-                "reads Fabric Engine only"
-            )
         return ""
 
     def _unplaced_gate(self, device: Device) -> str:
@@ -1021,20 +1018,6 @@ class Discovery:
             path.append(walk.name or _host_of(walk))
             walk = parent
         return path
-
-    def _looks_fabric_engine(self, device: Device) -> bool:
-        """Does what a neighbour said about this box sound like Fabric Engine?
-
-        Empty means "no idea", which is a yes: LLDP descriptions are optional
-        and a box that gave none is not a box to skip on a guess. The banner
-        settles it after the login, before any other command runs.
-        """
-        if not device.description:
-            return True
-        return any(
-            platform.key == FABRIC_ENGINE and platform.identifies(device.description)
-            for platform in self.platforms
-        )
 
     def _note_scope(self, why: str, device: Device) -> bool:
         """Remember a device the scope kept us out of. Always returns False."""
@@ -1154,8 +1137,13 @@ def _claim_id(claim: Claim) -> str:
     )
 
 
-def _duration(seconds: float) -> str:
-    """`90` -> `1m 30s`. For a bound a person is about to agree to."""
+def spoken(seconds: float) -> str:
+    """`90` -> `1m 30s`. For a bound a person is about to agree to.
+
+    Public because the command line prints the same bounds this module enforces,
+    and two functions that round seconds slightly differently is how a run comes
+    to promise `5m` and report `4m 60s`.
+    """
     whole = round(seconds)
     if whole < 60:
         return f"{whole}s"

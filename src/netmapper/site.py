@@ -122,23 +122,9 @@ class Placement:
 
 
 def place(devices: dict[str, Device], rules: SiteRules | None = None) -> Placement:
-    """Assign every device a site and bundle them into drawn groups.
-
-    Groups come back sorted, and members within a group sorted, because the
-    layout has to be identical run to run (decision 0019).
-    """
+    """Assign every device a site, worked out from its name, and group them."""
     rules = rules or SiteRules()
-    site_of = {device_id: rules.resolve(device) for device_id, device in devices.items()}
-
-    buckets: dict[tuple[str, str], list[str]] = {}
-    for device_id, device in devices.items():
-        buckets.setdefault((site_of[device_id], device.area), []).append(device_id)
-
-    groups = tuple(
-        Group(site=site, area=area, members=tuple(sorted(members)))
-        for (site, area), members in sorted(buckets.items())
-    )
-    return Placement(site_of=site_of, groups=groups)
+    return _grouped(devices, {device_id: rules.resolve(d) for device_id, d in devices.items()})
 
 
 def regroup(devices: dict[str, Device]) -> Placement:
@@ -149,7 +135,16 @@ def regroup(devices: dict[str, Device]) -> Placement:
     through `anonymize`: its names are pseudonyms, its ids are new, and its site
     labels were pseudonymised together so that the grouping survives.
     """
-    site_of = {device_id: (device.site or UNNAMED) for device_id, device in devices.items()}
+    return _grouped(devices, {device_id: (d.site or UNNAMED) for device_id, d in devices.items()})
+
+
+def _grouped(devices: dict[str, Device], site_of: dict[str, str]) -> Placement:
+    """One group per site and SPB area, sorted, with sorted members.
+
+    Sorted twice over because the layout has to be identical run to run: two
+    plans of the same network have to diff, and a printed copy has to match the
+    one on screen (0019).
+    """
     buckets: dict[tuple[str, str], list[str]] = {}
     for device_id, device in devices.items():
         buckets.setdefault((site_of[device_id], device.area), []).append(device_id)

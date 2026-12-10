@@ -71,3 +71,11 @@ a hang look the same.
   of one run, and a standing default would silently drop half a plan the day
   another platform lands.
 - The progress lines go to stderr, so `netmapper plan | something` is unchanged.
+
+---
+
+**Amended by [0039](0039-one-way-to-say-a-thing.md).** `--fabric-engine-only`
+is gone: `--dial-only` is the limit that says which boxes this tool may log in
+to. `--no-expand` is gone too, in favour of `--expand-hops 0`, which is the
+same bound said once - and said in the gate that records what it refused, which
+the boolean did not do.

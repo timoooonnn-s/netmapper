@@ -65,16 +65,13 @@ no files were written. Drop --dry-run to do it, or narrow it first:
 | flag | what it does |
 |---|---|
 | `--depth N` | nothing more than N hops from the seed is dialled, **fabric included**. `--depth 0` is the tightest run there is: one login, and every fabric member and LLDP neighbour still named on the plan from it |
-| `--expand-hops N` | how far past the seed the LLDP crawl may wander. Default **2**. Fabric members are exempt from *this* limit - one login names every member, so reading the fabric is bounded whatever its diameter - but not from `--depth` |
-| `--no-fabric` | read the fabric's roster without logging in to its members. Every member still named and drawn |
+| `--expand-hops N` | how far past the seed the LLDP crawl may wander. Default **2**; **0** follows no LLDP at all. Fabric members are exempt from *this* limit - one login names every member, so reading the fabric is bounded whatever its diameter - but not from `--depth` |
 | `--with-endpoints` | draw the phones, printers and servers LLDP mentions as devices of their own, instead of counting them on the port they were seen on |
-| `--no-expand` | the fabric only, follow no LLDP at all |
 | `--dial-only PATTERN` | log in to nothing but host names matching this (repeatable; adds to `[dial] only`) |
 | `--never-dial PATTERN` | never log in to a host name matching this (repeatable; adds to `[dial] never`). Beats `--dial-only` |
 | `--through PATTERN` | one direction only: a device is read if it, or anything between it and the seed, matches (repeatable) |
 | `--area AREA` | only read this SPB area (repeatable) |
 | `--site SITE` | only read this site, as `netmapper.toml` resolves site names (repeatable) |
-| `--fabric-engine-only` | dial Fabric Engine switches and nothing else. A device whose LLDP description names another platform is never dialled; one that turns out to be another platform is left after the banner, before any other command runs |
 | `--workers N` | sessions at a time. Default 4 |
 | `--pace SECONDS` | wait this long before each session opens |
 
@@ -332,7 +329,7 @@ Optional; everything has a working default. Read from `--config`, else
 | `pace` | 0.0 | seconds each session waits before opening |
 | `max_sessions` | 200 | a guard against a runaway crawl. It counts sessions, not nodes |
 | `depth` | - | how far out a run may go, in hops, fabric included. `--depth` wins. `0` reads the seed only |
-| `expand_hops` | 2 | how far past the seed the LLDP crawl may wander. 0 is the same as `--no-expand` |
+| `expand_hops` | 2 | how far past the seed the LLDP crawl may wander. **0** follows no LLDP at all |
 | `scope` | - | `seed`, `fabric`, `site` or `estate`, as a default for `--scope` |
 | `confirm` | false | ask before each wave of logins. Worth leaving on in a production estate |
 | `max_time` | 0 | seconds a run may spend opening sessions. 0 is no limit |
@@ -652,10 +649,6 @@ any other session - a run with no budget left recognises the box, leaves it
 So the cost of a box nobody described in advance is up to two extra commands,
 plus one extra login if the first guess was the wrong family. A box LLDP already
 described costs neither.
-
-`--fabric-engine-only` is unaffected and still means what it says: that run
-opens Fabric Engine sessions and no others, asks one probe, and declines
-anything else before reading it.
 
 ---
 

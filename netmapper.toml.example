@@ -30,7 +30,8 @@ max_sessions = 200
 # How far past the seed the LLDP crawl may wander, in hops. The fabric itself
 # is never cut by this - one login names every member, so reading all of them
 # is bounded whatever the diameter. This bounds the walk into everything else,
-# which is the part nobody has measured. 0 is the same as --no-expand.
+# which is the part nobody has measured. 0 follows no LLDP at all, which is the
+# fabric and nothing else.
 expand_hops = 2
 
 # A local copy of the IEEE OUI file, if you have one. Without it netmapper uses

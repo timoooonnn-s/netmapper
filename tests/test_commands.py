@@ -102,7 +102,7 @@ def test_a_command_from_the_file_is_the_one_that_reaches_the_wire(
         '[fabric_engine.steps]\nlldp = "show lldp neighbor summary"\n',
     )
     catalogue = load(path, known=KNOWN)
-    Discovery(lab, platforms=platforms(catalogue), options=Options(expand=False)).run(SEED)
+    Discovery(lab, platforms=platforms(catalogue), options=Options(expand_hops=0)).run(SEED)
 
     sent = lab.commands_to(SEED)
     assert "show lldp neighbor summary" in sent
@@ -122,7 +122,7 @@ def test_a_release_block_only_applies_to_the_releases_it_names(lab: Estate, tmp_
         '[fabric_engine.release."9.*"]\nlacp = "show lacp interface nine"\n',
     )
     catalogue = load(path, known=KNOWN)
-    Discovery(lab, platforms=platforms(catalogue), options=Options(expand=False)).run(SEED)
+    Discovery(lab, platforms=platforms(catalogue), options=Options(expand_hops=0)).run(SEED)
 
     sent = lab.commands_to(SEED)
     assert "show lacp interface nine" in sent

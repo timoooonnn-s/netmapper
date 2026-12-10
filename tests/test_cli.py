@@ -131,7 +131,7 @@ def test_plan_says_what_it_will_do_before_it_does_it(
     on stderr, before the first session (0028) - and then says what it is doing
     while it does it, because silence and a hang look the same.
     """
-    run(["plan", SEED, "--fabric-engine-only", "--depth", "3"], plans, lab)
+    run(["plan", SEED, "--depth", "3"], plans, lab)
     printed = capsys.readouterr().err
     assert "at most 200 sessions" in printed
     assert "4 at a time" in printed
@@ -140,7 +140,6 @@ def test_plan_says_what_it_will_do_before_it_does_it(
     # The two limits interact, and the looser of them is a lie about what the
     # run will do: say which one is actually doing the work (0036).
     assert "--depth 3 is not the binding limit here: --expand-hops 2 is" in printed
-    assert "Fabric Engine only" in printed
     assert "wave 1: 1 to read" in printed
     assert "read 4 of 4 devices in 4 session(s)" in printed
 
@@ -178,13 +177,18 @@ def test_an_unreadable_estate_still_produces_a_plan(estate: BuildEstate, plans: 
 
 
 def test_anonymize_keeps_the_names_out_of_the_artifacts(lab: Estate, plans: Path) -> None:
-    """0019: the pseudonymous copy is what gets rendered, the real one is stored."""
-    run(["plan", SEED, "--anonymize", "--svg"], plans, lab)
-    for path in [*files(plans, "*.html"), *files(plans, "*.svg"), *files(plans, "*.drawio")]:
+    """0019: nothing recognisable reaches a file somebody may mail on.
+
+    The real run stays where it was, which is what `drift` compares against.
+    """
+    run(["plan", SEED], plans, lab)
+    run(["anonymize", "--svg"], plans)
+    copy = sorted(plans.iterdir())[-1]
+    for path in [*copy.glob("*.html"), *copy.glob("*.svg"), *copy.glob("*.drawio")]:
         text = path.read_text()
         assert "fe-01" not in text
         assert "10.99.0.11" not in text
-    assert "fe-01" in files(plans, "run.json")[0].read_text()  # drift needs the real one
+    assert "fe-01" in files(plans, "run.json")[0].read_text()  # the original is intact
 
 
 def test_anonymize_still_draws_every_device(lab: Estate, plans: Path) -> None:
@@ -194,8 +198,9 @@ def test_anonymize_still_draws_every_device(lab: Estate, plans: Path) -> None:
     again before it is drawn - get that wrong and the file is a legend with an
     empty page under it, which is a thing that is easy not to notice.
     """
-    run(["plan", SEED, "--anonymize"], plans, lab)
-    page = files(plans, "*.html")[0].read_text()
+    run(["plan", SEED], plans, lab)
+    run(["anonymize"], plans)
+    page = sorted(plans.glob("*/*.html"))[-1].read_text()
     assert page.count('class="node"') == 4
 
 

@@ -377,12 +377,19 @@ def test_the_second_login_is_dropped_rather_than_exceed_the_session_limit(
     assert any("session limit left no room" in finding.title for finding in plan.findings)
 
 
-def test_a_fabric_engine_only_run_leaves_an_ers_alone(estate: BuildEstate) -> None:
-    """0028's mode is a family filter and this platform is outside it by design.
-    The switch stays SEEN rather than FAILED, and no second command is sent.
+def test_a_run_that_follows_no_lldp_still_says_where_it_did_not_go(
+    estate: BuildEstate,
+) -> None:
+    """A limit that hides what it refused is not a limit, it is a secret.
+
+    `--no-expand` used to drop LLDP neighbours before the scope gate ran, so a
+    run that followed no LLDP wrote no out-of-scope finding at all: the plan
+    gave no sign there had ever been anywhere else to go. There is one limit
+    now, `expand_hops`, enforced by the gate that writes down what it refused
+    (0012, 0039).
     """
     seed = "10.0.0.9"
-    dialler = estate({seed: ERS})
-    plan = Discovery(dialler, options=Options(workers=1, fabric_engine_only=True)).run(seed)
-    assert plan.devices[seed].status is not Status.READ
-    assert dialler.commands_to(seed) == ["show sys-info"]
+    plan = Discovery(estate({seed: ERS}), options=Options(workers=1, expand_hops=0)).run(seed)
+    refusals = [f.title for f in plan.findings if f.rule == "out-of-scope"]
+    assert any("follows no LLDP past the seed" in title for title in refusals)
+    assert {d.name for d in plan.devices.values()} == {"old-acc-01", "dvr-01", "dvr-02"}

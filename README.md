@@ -183,14 +183,11 @@ netmapper commands                # every command it would send, as a file
 | `--for TIME` | open no new sessions after `90s`, `5m`, `1h` |
 | `--depth N` | read nothing more than N hops from the seed, **fabric included**. `0` reads the seed alone |
 | `--expand-hops N` | how far past the seed the LLDP crawl may wander (default 2) |
-| `--no-fabric` | take the fabric's roster without logging in to its members |
 | `--with-endpoints` | draw phones and printers as devices instead of counting them per port |
 | `--never-dial PAT` | never log in to a host name like this - the one limit that binds the fabric too |
 | `--dial-only PAT` | log in to nothing else |
 | `--through PAT` | one direction only: read what lies past a device whose name matches |
-| `--fabric-engine-only` | dial Fabric Engine switches and nothing else |
-| `--no-expand` | the fabric only, follow no LLDP |
-| `--anonymize` | pseudonyms instead of names, addresses and serials |
+| `--expand-hops 0` | the fabric only, follow no LLDP |
 | `--with-routes` | keep every prefix in the snapshot - **a much larger file** |
 | `--svg`, `--per-site` | more output formats, more files |
 

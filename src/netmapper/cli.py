@@ -31,7 +31,7 @@ from typing import Any
 from . import anonymize as anonymizer
 from . import commands as command_file
 from . import rules
-from .collect import Dialler, Discovery, Options
+from .collect import Dialler, Discovery, Options, spoken
 from .config import Config, ConfigError, Credentials, credentials, load
 from .dial import SessionLayerMissing, sessions
 from .drift import compare
@@ -94,7 +94,7 @@ SCOPES: dict[str, Scope] = {
     ),
     "fabric": Scope(
         "the fabric, read properly, and no LLDP crawl at all",
-        {"expand": False},
+        {"expand_hops": 0},
     ),
     "site": Scope(
         "the fabric and its neighbours, but only at the site the seed turns out to be at",
@@ -120,10 +120,8 @@ def _scoped(options: Options, args: argparse.Namespace) -> Options:
         options = replace(options, **preset.settings)
     if args.depth is not None:
         options = replace(options, max_hops=args.depth)
-    if args.read_fabric is not None:
-        options = replace(options, read_fabric=args.read_fabric)
-    if args.no_expand:
-        options = replace(options, expand=False)
+    if args.expand_hops is not None:
+        options = replace(options, expand_hops=max(0, args.expand_hops))
     return options
 
 
@@ -151,7 +149,7 @@ def _asker() -> Callable[[int, Sequence[Device], float], bool]:
         nonlocal everything
         if everything or not sys.stdin.isatty():
             return True
-        estimate = f", about {_spoken(seconds)}" if seconds >= 30 else ""
+        estimate = f", about {spoken(seconds)}" if seconds >= 30 else ""
         while True:
             print(
                 f"  wave {number}: {len(wave)} device(s) to log in to{estimate}",
@@ -170,11 +168,6 @@ def _asker() -> Callable[[int, Sequence[Device], float], bool]:
     return ask
 
 
-def _spoken(seconds: float) -> str:
-    whole = round(seconds)
-    return f"{whole}s" if whole < 60 else f"{whole // 60}m {whole % 60}s"
-
-
 def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
     config = _config(args)
     seed = args.seed or config.seed
@@ -182,13 +175,9 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
         raise CliError("no seed: give one as an argument or put it in netmapper.toml")
 
     options = config.options(
-        expand=not args.no_expand,
-        max_hops=args.depth,
         areas=args.area,
         only_sites=args.site,
         keep_routes=args.with_routes,
-        expand_hops=args.expand_hops,
-        fabric_engine_only=args.fabric_engine_only,
         dial_only=args.dial_only,
         never_dial=args.never_dial,
         through=args.through,
@@ -283,7 +272,7 @@ def _bounds(options: Options) -> str:
     if options.pace:
         parts.append(f"{options.pace}s apart")
     if options.budget_seconds:
-        parts.append(f"no new sessions after {_spoken(options.budget_seconds)}")
+        parts.append(f"no new sessions after {spoken(options.budget_seconds)}")
     if options.max_hops == 0:
         # Everything below is a limit on a crawl that is not going to happen.
         parts.append(
@@ -293,8 +282,8 @@ def _bounds(options: Options) -> str:
         return "bounds: " + ", ".join(parts)
     if options.max_hops is not None:
         parts.append(f"nothing more than {options.max_hops} hop(s) out, the fabric included")
-    if not options.expand:
-        parts.append("the fabric only, no LLDP expansion")
+    if not options.expand_hops:
+        parts.append("the fabric only, no LLDP crawl")
     else:
         parts.append(f"the LLDP crawl stops {options.reach} hop(s) out")
         # Say which of the two limits is doing the work. `--depth 3` with the
@@ -309,8 +298,6 @@ def _bounds(options: Options) -> str:
         parts.append("the fabric's roster is read, its members are not dialled")
     if options.seed_site_only:
         parts.append("the seed's own site only")
-    if options.fabric_engine_only:
-        parts.append("Fabric Engine only")
     if options.dial_rules.restricts:
         parts.append(options.dial_rules.describe())
     if options.dry_run:
@@ -435,9 +422,7 @@ def _anonymize(args: argparse.Namespace, _dialler: Dialler | None) -> int:
     anonymous.run.run_id = store.next_run_id()
     placement = regroup(anonymous.devices)
     directory = store.save(anonymous)
-    # It is already anonymous: asking `_write_artifacts` to do it again would
-    # pseudonymise the pseudonyms.
-    written = _write_artifacts(anonymous, placement, store, replace_flag(args, anonymize=False))
+    written = _write_artifacts(anonymous, placement, store, args)
 
     print(term.summary(anonymous, placement))
     print()
@@ -448,11 +433,6 @@ def _anonymize(args: argparse.Namespace, _dialler: Dialler | None) -> int:
     print()
     print("the mapping back to the real names was not written anywhere, by design")
     return 0
-
-
-def replace_flag(args: argparse.Namespace, **values: object) -> argparse.Namespace:
-    """A copy of the parsed arguments with some of them changed."""
-    return argparse.Namespace(**{**vars(args), **values})
 
 
 def _write_artifacts(
@@ -466,16 +446,11 @@ def _write_artifacts(
     two files times four SVG layers is a folder nobody opens. So `plan` writes
     the whole plan, and `--per-site` adds the per-site sets.
     """
-    shown, note = _to_show(plan, args)
-    if shown is not plan:
-        # The pseudonymous copy has new device ids and new site labels, so the
-        # placement worked out for the real plan does not fit it. Its devices
-        # carry their own (pseudonymous) site, which is what to group by.
-        placement = regroup(shown.devices)
-    written = _write_one(shown, placement, store, args, site=ALL, title=note)
+    note = " (anonymised)" if plan.run.anonymized else ""
+    written = _write_one(plan, placement, store, args, site=ALL, title=note)
     if args.per_site:
         for site in placement.sites():
-            subject, subject_placement = _only(shown, placement, site)
+            subject, subject_placement = _only(plan, placement, site)
             written.extend(
                 _write_one(subject, subject_placement, store, args, site=site, title=note)
             )
@@ -512,19 +487,6 @@ def _write_one(
             path.write_text(svg.render(plan, geometry, layer, title=heading), encoding="utf-8")
             written.append(path)
     return written
-
-
-def _to_show(plan: Plan, args: argparse.Namespace) -> tuple[Plan, str]:
-    """The plan as it will be rendered: the real one, or a swept pseudonym of it."""
-    if not args.anonymize:
-        return (plan, "")
-    anonymous, vault = anonymizer.anonymize(plan)
-    leaks = anonymizer.leaks(anonymous, vault)
-    if leaks:
-        raise CliError(
-            "anonymising left something behind, so nothing was written:\n  " + "\n  ".join(leaks)
-        )
-    return (anonymous, " (anonymised)")
 
 
 def _only(plan: Plan, placement: Placement, site: str) -> tuple[Plan, Placement]:
@@ -640,14 +602,6 @@ def _scope_arguments(sub: argparse.ArgumentParser) -> None:
         "nothing else, which still names every fabric member and every neighbour",
     )
     sub.add_argument(
-        "--no-fabric",
-        dest="read_fabric",
-        action="store_false",
-        default=None,
-        help="take the fabric's roster without logging in to its members: every member "
-        "named and drawn, one session",
-    )
-    sub.add_argument(
         "--with-endpoints",
         action="store_true",
         help="draw the phones, printers and servers LLDP mentions as devices of their "
@@ -682,18 +636,10 @@ def _scope_arguments(sub: argparse.ArgumentParser) -> None:
         help="how far past the seed the LLDP crawl may wander (default 2; the fabric is never cut)",
     )
     sub.add_argument(
-        "--fabric-engine-only",
-        action="store_true",
-        help="dial Fabric Engine switches and nothing else - the family netmapper is sure of",
-    )
-    sub.add_argument(
         "--area", action="append", default=[], metavar="AREA", help="only read this SPB area"
     )
     sub.add_argument(
         "--site", action="append", default=[], metavar="SITE", help="only read this site"
-    )
-    sub.add_argument(
-        "--no-expand", action="store_true", help="read the fabric only, follow no LLDP"
     )
     sub.add_argument("--workers", type=int, metavar="N", help="sessions at a time (default 4)")
     sub.add_argument("--pace", type=float, metavar="SECONDS", help="wait before each session")
@@ -734,11 +680,6 @@ def _parser() -> argparse.ArgumentParser:
     plan.add_argument("seed", nargs="?", default="", help="the switch to start from")
     _artifact_arguments(plan)
     plan.add_argument(
-        "--anonymize",
-        action="store_true",
-        help="render pseudonyms: no host names, addresses or serials (decision 0019)",
-    )
-    plan.add_argument(
         "--with-routes",
         action="store_true",
         help="keep every VRF's prefixes in the snapshot - a much larger file (decision 0027)",
@@ -777,7 +718,7 @@ def _parser() -> argparse.ArgumentParser:
     common(anonymous)
     anonymous.add_argument("--run", default="latest", help="which stored run to copy")
     _artifact_arguments(anonymous)
-    anonymous.set_defaults(handler=_anonymize, anonymize=True)
+    anonymous.set_defaults(handler=_anonymize)
 
     show = commands.add_parser("show", help="a stored run, or one device in it")
     common(show)
@@ -788,9 +729,4 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def layer_names() -> list[str]:
-    """Kept for `--layer` style arguments and for `layer_by_key`'s error message."""
-    return [layer.key for layer in LAYERS]
-
-
-__all__ = ["CliError", "layer_by_key", "layer_names", "main"]
+__all__ = ["CliError", "layer_by_key", "main"]

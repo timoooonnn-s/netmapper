@@ -44,14 +44,12 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Callable
-from typing import Any, TypeVar
 
 import fabric_weft as weft
 
 from ..commands import Catalogue, Defaults
 from ..model import Device, Port, Role, Source, Status, normalize_mac
-from .base import Claim, Collected, Runner, collect_steps
+from .base import Claim, Collected, Runner, collect_steps, records
 
 KEY = "junos"
 VENDOR = "Juniper Networks"
@@ -101,8 +99,6 @@ ROLES: tuple[tuple[str, Role], ...] = (
     ("ex", Role.ACCESS),
 )
 
-RecordT = TypeVar("RecordT")
-Parse = Callable[..., "weft.ParseResult[RecordT]"]
 
 PORT_PARTS = re.compile(r"(\d+)")
 
@@ -152,7 +148,7 @@ class Junos:
         device.vendor = VENDOR
         device.status = Status.READ
 
-        interfaces = _records(device, output, "interfaces", weft.parse_junos_interfaces_terse)
+        interfaces = records(device, output, "interfaces", weft.parse_junos_interfaces_terse)
         device.ports = _ports(interfaces)
         _addresses(device, interfaces)
 
@@ -161,7 +157,7 @@ class Junos:
     # ------------------------------------------------------------------ identity
 
     def _identity(self, device: Device, output: dict[str, str]) -> None:
-        for version in _records(device, output, "version", weft.parse_junos_version):
+        for version in records(device, output, "version", weft.parse_junos_version):
             device.name = device.name or version.host_name
             device.model = version.model
             device.release = version.release or ""
@@ -196,7 +192,7 @@ class Junos:
                 remote_port=neighbour.port_info or "",
                 speed_mbps=None,  # `show interfaces terse` prints no speed
             )
-            for neighbour in _records(device, output, "lldp", weft.parse_junos_lldp_neighbors)
+            for neighbour in records(device, output, "lldp", weft.parse_junos_lldp_neighbors)
         ]
 
 
@@ -290,29 +286,8 @@ def _role(model: str) -> Role:
     return next((role for prefix, role in ROLES if lowered.startswith(prefix)), Role.UNKNOWN)
 
 
-def _records(
-    device: Device, output: dict[str, str], label: str, parse: Parse[RecordT]
-) -> tuple[RecordT, ...]:
-    """Parse one step's output, noting on the device anything unreadable in it."""
-    text = output.get(label)
-    if text is None:  # the command itself failed; collect_steps already said so
-        return ()
-    result = parse(text)
-    _note_skipped(device, result)
-    return result.records
 
 
-def _note_skipped(device: Device, result: weft.ParseResult[Any]) -> None:
-    """Record lines the parser could not read - but not an absent table.
-
-    On a platform this unproven the skipped lines are the most valuable output
-    netmapper produces: they are what the first real session will be read for.
-    An absent table is still not a problem, for the reason
-    `fabric_engine._note_skipped` gives.
-    """
-    for skipped in result.skipped:
-        if skipped.line.strip():
-            device.problems.append(f"{result.command}: {skipped.reason}: {skipped.line.strip()}")
 
 
 PLATFORM = Junos()

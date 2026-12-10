@@ -28,7 +28,7 @@ from typing import Any
 from xml.sax.saxutils import escape
 
 from ..layers import DEFAULT_LAYER, LAYERS, link_label, node_lines, speed_word
-from ..layout import Geometry, GroupBox, link_ends
+from ..layout import Geometry, link_ends
 from ..model import Device, Plan, Port, Status
 from ..site import Placement
 from . import svg
@@ -138,7 +138,7 @@ def _zoom_controls() -> list[str]:
     to move over it.
     """
     return [
-        '<div class="zoom">',
+        '<div class="zoombar">',
         '<button class="zoom" id="zoom-out" title="smaller">&minus;</button>',
         '<input id="zoom-level" type="text" inputmode="numeric" size="4" value="fit" '
         'title="type a percentage and press enter" aria-label="zoom percentage">',
@@ -180,13 +180,13 @@ def _svg(plan: Plan, geometry: Geometry) -> str:
 
 def _svg_body(plan: Plan, geometry: Geometry) -> Iterator[str]:
     group_of = {
-        device_id: _group_key(frame)
+        device_id: frame.group.label
         for frame in geometry.groups
         for device_id in frame.group.members
     }
     for frame in geometry.groups:
         yield (
-            f'<g class="frame" data-group="{escape(_group_key(frame))}">'
+            f'<g class="frame" data-group="{escape(frame.group.label)}">'
             + "".join(svg.group_frame(frame))
             + "</g>"
         )
@@ -218,10 +218,6 @@ def _svg_body(plan: Plan, geometry: Geometry) -> Iterator[str]:
             f'data-group="{escape(group_of.get(device_id, ""))}" '
             f'data-find="{escape(_searchable(device))}" tabindex="0">' + "".join(pieces) + "</g>"
         )
-
-
-def _group_key(frame: GroupBox) -> str:
-    return frame.group.label
 
 
 def _searchable(device: Device) -> str:
@@ -323,10 +319,6 @@ _CSS = """
 :root{--ink:#202124;--dim:#5f6368;--line:#dadce0;--bg:#f1f3f4;--panel:#ffffff;
 --critical:#c5221f;--warning:#b06000;--info:#5f6368}
 *{box-sizing:border-box}
-/* The buttons share the `zoom` class with the bar they sit in, so `.zoom`'s own
-   `display:flex` was beating the `hidden` attribute and a hidden button stayed
-   on screen. Nothing in this page wants a hidden element laid out. */
-[hidden]{display:none!important}
 body{margin:0;font:14px/1.45 'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif;
 color:var(--ink);background:var(--bg)}
 header{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:center;padding:12px 18px;
@@ -334,7 +326,7 @@ background:var(--panel);border-bottom:1px solid var(--line)}
 header h1{margin:0;font-size:17px}
 header p{margin:2px 0 0;color:var(--dim);font-size:12px;white-space:pre}
 .titles{margin-right:auto}
-.layers,.zoom{display:flex;gap:6px;align-items:center}
+.layers,.zoombar{display:flex;gap:6px;align-items:center}
 button.layer,button.zoom{font:inherit;font-size:13px;padding:5px 12px;border:1px solid var(--line);
 background:#fff;border-radius:999px;cursor:pointer}
 button.zoom{padding:5px 10px;min-width:34px}
@@ -393,7 +385,7 @@ g.device.hidden,g.link.hidden,g.frame.hidden{display:none}
 @media (max-width:900px){main{flex-direction:column;height:auto}
 #canvas{height:70vh;flex:none}
 aside{width:auto;border-left:0;border-top:1px solid var(--line)}}
-@media print{header .layers,header .zoom,#search,aside{display:none}main{height:auto}
+@media print{header .layers,header .zoombar,#search,aside{display:none}main{height:auto}
 #canvas{overflow:visible;padding:0;display:block}
 #plan-svg{width:100%!important;min-width:0!important}}
 """

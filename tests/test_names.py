@@ -307,10 +307,13 @@ def test_a_flag_narrows_what_the_file_said_and_never_widens_it(tmp_path: Path) -
     assert [p.text for p in options.dial_rules.through] == ["??-12-*"]
 
 
-def test_the_command_line_depth_wins_over_the_file(tmp_path: Path) -> None:
+def test_the_file_sets_the_depth_and_the_flag_is_layered_on_in_cli(tmp_path: Path) -> None:
+    """`options()` is the file's answer. What was typed is `cli`'s to apply on
+    top of it, so a flag that was not given cannot overwrite a setting that was
+    (0039).
+    """
     path = tmp_path / "netmapper.toml"
     path.write_text("depth = 4\n")
-    assert load(path).options(max_hops=1).max_hops == 1
     assert load(path).options().max_hops == 4
 
 

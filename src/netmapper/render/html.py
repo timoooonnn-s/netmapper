@@ -340,10 +340,16 @@ main{display:flex;align-items:stretch;height:calc(100vh - 62px)}
    canvas scaled to fit used to start hard against the top left corner with its
    right-hand half out of the pane, which reads as a plan that is broken rather
    than a plan that is big (0038). */
-#canvas{flex:1;overflow:auto;background:#fff;display:flex;align-items:center;
-justify-content:center;padding:28px}
+/* The plan is centred with `margin:auto` on the child, not with
+   `justify-content`, and nothing clamps its width. Both matter above 100%:
+   `max-width` silently pinned a 230-device plan to the pane's width whatever
+   the zoom said, and `justify-content:center` on an overflowing flex child
+   makes its left edge unreachable - you cannot scroll to what is off the
+   start of the box. `margin:auto` centres while it fits and gives way to the
+   scrollbars when it does not (0041). */
+#canvas{flex:1;overflow:auto;background:#fff;display:flex;padding:28px}
 #canvas.panning{cursor:grabbing}
-#plan-svg{display:block;flex:none;max-width:100%;height:auto}
+#plan-svg{display:block;flex:none;margin:auto;height:auto}
 aside{width:360px;flex:none;border-left:1px solid var(--line);background:var(--panel);
 overflow:auto;padding:14px 16px}
 aside h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--dim);
@@ -686,7 +692,10 @@ svg.addEventListener('pointercancel', function () { held = null; });
 var canvas = document.getElementById('canvas');
 var view = svg.viewBox.baseVal;
 var readout = document.getElementById('zoom-level');
-var STEPS = [0.2, 0.25, 0.33, 0.5, 0.67, 0.8, 1, 1.25, 1.5, 2, 3, 4];
+/* The ceiling is for reading a port label on a plan of four hundred, where
+   `fit` is about 15%: 400% was not enough headroom once that was the normal
+   case. The floor is below any plan's `fit`, so stepping down always moves. */
+var STEPS = [0.05, 0.1, 0.2, 0.25, 0.33, 0.5, 0.67, 0.8, 1, 1.25, 1.5, 2, 3, 4, 6, 8];
 var zoom = 0;  /* 0 means fit: the factor follows the pane */
 
 function paneSize() {

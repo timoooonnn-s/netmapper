@@ -138,6 +138,32 @@ def regroup(devices: dict[str, Device]) -> Placement:
     return _grouped(devices, {device_id: (d.site or UNNAMED) for device_id, d in devices.items()})
 
 
+def _areas_by_site(devices: dict[str, Device], site_of: dict[str, str]) -> dict[str, str]:
+    """Each site's main SPB area: the one most of its devices are in.
+
+    A device whose area nobody knows is drawn with its site rather than in a
+    frame of its own. An unread device has no area - nobody logged in to ask -
+    and on a real estate that is most of the access layer's neighbours. Giving
+    them a frame apart put every one of them across the page from the switch
+    that reported it, and its link across the drawing with it: the same mistake
+    as scoping a run to the "unplaced" bucket, which is also not a place (0039,
+    0041).
+
+    Only a known area that disagrees still splits a site, which is the case the
+    grouping is for: one campus, two SPB areas, drawn apart.
+    """
+    counts: dict[str, dict[str, int]] = {}
+    for device_id, device in devices.items():
+        if device.area:
+            per_site = counts.setdefault(site_of[device_id], {})
+            per_site[device.area] = per_site.get(device.area, 0) + 1
+    # Most members first, then by area, so the choice is the same every run.
+    return {
+        site: sorted(areas.items(), key=lambda pair: (-pair[1], pair[0]))[0][0]
+        for site, areas in counts.items()
+    }
+
+
 def _grouped(devices: dict[str, Device], site_of: dict[str, str]) -> Placement:
     """One group per site and SPB area, sorted, with sorted members.
 
@@ -145,9 +171,11 @@ def _grouped(devices: dict[str, Device], site_of: dict[str, str]) -> Placement:
     plans of the same network have to diff, and a printed copy has to match the
     one on screen (0019).
     """
+    areas = _areas_by_site(devices, site_of)
     buckets: dict[tuple[str, str], list[str]] = {}
     for device_id, device in devices.items():
-        buckets.setdefault((site_of[device_id], device.area), []).append(device_id)
+        site = site_of[device_id]
+        buckets.setdefault((site, device.area or areas.get(site, "")), []).append(device_id)
     groups = tuple(
         Group(site=site, area=area, members=tuple(sorted(members)))
         for (site, area), members in sorted(buckets.items())

@@ -161,8 +161,12 @@ a person, never as a service account.
 | **double-click** a device | keep just it and what it is cabled to; everything else is hidden |
 | shift + double-click | add another device to the focus |
 | escape, or **unfocus** | show the whole plan again |
-| the zoom box | type a percentage and press enter; empty or `fit` means the whole plan |
+| the zoom box | type a percentage and press enter; empty or `fit` means the whole plan. 5% to 800% |
 | ctrl/cmd + wheel, `+`, `-`, `0` | zoom; drag the background to move about |
+
+A device whose SPB area nobody knows - anything LLDP named that was never
+dialled - is drawn inside its own site's frame rather than in one of its own
+(0041). Only a known area that disagrees splits a site into two frames.
 | drag a device | move the box. Not saved anywhere, by design (0019) |
 
 `fit` means the whole plan in the pane, both ways, centred with room around it.

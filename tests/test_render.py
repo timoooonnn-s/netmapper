@@ -225,6 +225,32 @@ def test_an_artifact_fetches_nothing(
 # ------------------------------------------------------------------------ html
 
 
+def test_nothing_in_the_css_clamps_the_plan_to_the_pane(
+    plan: Plan, geometry: Geometry, placement: Placement
+) -> None:
+    """Zoom sets an explicit pixel width; a CSS rule must not overrule it.
+
+    `#plan-svg{max-width:100%}` did, and it is the worst kind of bug to find by
+    reading code: every control still worked, the readout still said 400%, and
+    the drawing never moved. On a 230-device plan `fit` is about 15%, so the
+    whole zoom range above it was dead.
+
+    `justify-content:center` is the same class of mistake. An overflowing flex
+    child centred that way puts its own left edge out of reach - no scrollbar
+    goes there - so zooming in on a big plan loses the left of it (0041).
+    """
+    page = html.render(plan, geometry, title="t", placement=placement)
+    css = page[page.index("<style>") : page.index("</style>")]
+    rules = {
+        name: css[css.index(name) : css.index("}", css.index(name))]
+        for name in ("#plan-svg{", "#canvas{")
+    }
+    assert "max-width" not in rules["#plan-svg{"]
+    assert "margin:auto" in rules["#plan-svg{"]  # centres, and gives way to scroll
+    assert "justify-content" not in rules["#canvas{"]
+    assert "overflow:auto" in rules["#canvas{"]
+
+
 def test_the_html_carries_every_layer(plan: Plan, geometry: Geometry, placement: Placement) -> None:
     """All four layers are in the one file, switched by CSS - no second request."""
     page = html.render(plan, geometry, title="t", placement=placement)

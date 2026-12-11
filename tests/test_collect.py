@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import pytest
-from conftest import Estate
+from conftest import Estate, Replay
 
 from netmapper.claims import is_endpoint, is_network_gear
 from netmapper.collect import Discovery
@@ -40,6 +40,11 @@ BuildEstate = Callable[..., Estate]
 @pytest.fixture
 def lab(estate: BuildEstate) -> Estate:
     return estate(dict(LAB))
+
+
+def estate_like(lab: Estate) -> Estate:
+    """A second estate of the same captures: the switches, next time you dial."""
+    return Estate(folders=dict(LAB))
 
 
 def discover(dialler: Estate, **options: object) -> Plan:
@@ -459,3 +464,112 @@ def test_a_seed_with_no_site_stops_a_site_scoped_run(lab: Estate) -> None:
     assert lab.dialled == [SEED]
     assert "does not place it at a site" in plan.run.stopped
     assert [f for f in plan.findings if f.rule == "run-stopped"]
+
+
+# --------------------------------------------------------------- carrying on
+
+
+class _Interrupts(Estate):
+    """Ctrl-C once the seed is read, the way somebody stops a long run."""
+
+    def open(self, host: str, *, device_type: str = "") -> Replay:
+        if self.dialled and host != SEED:
+            raise KeyboardInterrupt
+        return super().open(host, device_type=device_type)
+
+
+def test_a_continued_run_reads_only_what_was_left(lab: Estate) -> None:
+    """The point of the whole thing: a device already read is not dialled again.
+
+    An estate of four hardly makes the case; an estate of four hundred, stopped
+    an hour in, is hours of sessions saved for nothing in return (0043).
+    """
+    stopped = discover(lab, max_hops=0, read_fabric=False)
+    assert len([d for d in stopped.devices.values() if d.status is Status.READ]) == 1
+
+    rest = estate_like(lab)
+    plan = Discovery(rest, options=Options(workers=1)).resume(stopped)
+    assert SEED not in rest.dialled  # the seed was read last time and stays read
+    assert len(rest.dialled) == 3
+    assert len([d for d in plan.devices.values() if d.status is Status.READ]) == 4
+
+
+def test_continuing_gets_the_same_plan_as_one_sweep(lab: Estate) -> None:
+    """Two halves of a run are one run, or the feature is worth nothing.
+
+    Links are the part that can go wrong: the stored ones are carried into the
+    new run's list so a cable reported in both halves is folded onto the link
+    that is already there, rather than drawn twice beside itself (0043).
+    """
+    whole = discover(lab)
+    stopped = Discovery(
+        estate_like(lab), options=Options(workers=1, max_hops=0, read_fabric=False)
+    ).run(SEED)
+    continued = Discovery(estate_like(lab), options=Options(workers=1)).resume(stopped)
+
+    assert set(continued.devices) == set(whole.devices)
+    key = lambda link: (link.a, link.a_port, link.b, link.b_port)  # noqa: E731
+    assert sorted(map(key, continued.links)) == sorted(map(key, whole.links))
+
+
+def test_a_run_stopped_with_ctrl_c_can_be_picked_up(lab: Estate) -> None:
+    """What a person actually does: watch it, stop it, read the plan, go on."""
+    stopped = Discovery(_Interrupts(folders=dict(LAB)), options=Options(workers=1)).run(SEED)
+    assert stopped.run.stopped == "it was interrupted"
+    assert not stopped.run.complete
+
+    plan = Discovery(estate_like(lab), options=Options(workers=1)).resume(stopped)
+    assert plan.run.complete  # it ran out of devices this time, not out of patience
+    assert plan.run.continued_from == stopped.run.run_id
+
+
+def test_continuing_wider_reads_what_the_old_limit_refused(lab: Estate) -> None:
+    """`--continue --depth 3` on a run that stopped at 0: the other use for this.
+
+    Nothing was interrupted - the first run did everything it was asked. The
+    scope gates are applied to the stored devices exactly as to new ones, so
+    raising a limit makes the devices it had refused eligible (0043).
+    """
+    narrow = discover(lab, max_hops=0, read_fabric=False)
+    assert any("more than 0 hop(s) out" in title for title in _scope_findings(narrow))
+
+    rest = estate_like(lab)
+    plan = Discovery(rest, options=Options(workers=1, max_hops=3)).resume(narrow)
+    assert sorted(rest.dialled) == sorted(a for a in LAB if a != SEED)
+    assert not _scope_findings(plan)
+
+
+def test_a_continue_with_nothing_left_opens_no_session(lab: Estate) -> None:
+    """Carrying on from a finished run is allowed and costs nothing.
+
+    Allowed because the flag means "carry on", not "only after a crash", and
+    somebody who is unsure whether a run finished should be able to ask without
+    it being a mistake.
+    """
+    whole = discover(lab)
+    rest = estate_like(lab)
+    plan = Discovery(rest, options=Options(workers=1)).resume(whole)
+    assert rest.dialled == []
+    assert len(plan.devices) == len(whole.devices)
+
+
+def test_a_plan_continued_days_later_says_which_half_is_old(lab: Estate) -> None:
+    """Two days merged into one plan that claims to be one sweep, with nothing
+    in the output saying which half is which, is the one way this feature can
+    mislead. So it does not: it says so, on the plan (0005, 0043).
+    """
+    stopped = discover(lab, max_hops=0, read_fabric=False)
+    stopped.run.finished = "2020-01-01T00:00:00+00:00"
+
+    plan = Discovery(estate_like(lab), options=Options(workers=1)).resume(stopped)
+    stale = [f for f in plan.findings if f.rule == "carried-over"]
+    assert len(stale) == 1
+    assert "1 device(s) were read" in stale[0].title
+    assert stopped.run.run_id in stale[0].evidence
+
+
+def test_a_plan_continued_straight_away_says_nothing_about_age(lab: Estate) -> None:
+    """Which is the normal case: stop it, look at it, carry on."""
+    stopped = discover(lab, max_hops=0, read_fabric=False)
+    plan = Discovery(estate_like(lab), options=Options(workers=1)).resume(stopped)
+    assert not [f for f in plan.findings if f.rule == "carried-over"]

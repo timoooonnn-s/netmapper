@@ -171,7 +171,9 @@ def _asker() -> Callable[[int, Sequence[Device], float], bool]:
 
 def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
     config = _config(args)
-    seed = args.seed or config.seed
+    store = RunStore(args.out or config.plans)
+    prior = _prior_run(args, store)
+    seed = args.seed or (prior.run.seed if prior is not None else "") or config.seed
     if not seed:
         raise CliError("no seed: give one as an argument or put it in netmapper.toml")
 
@@ -196,7 +198,6 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
 
     catalogue = _commands(args, config)
     live, who = _session(args, dialler)
-    store = RunStore(args.out or config.plans)
 
     run = RunInfo(
         run_id=store.next_run_id(),
@@ -214,7 +215,10 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
         )
     if catalogue.source:
         print(f"commands from {catalogue.source}", file=sys.stderr)
-    print(f"reading {seed} ...", file=sys.stderr)
+    if prior is None:
+        print(f"reading {seed} ...", file=sys.stderr)
+    else:
+        print(f"carrying on from {prior.run.run_id} ...", file=sys.stderr)
     print(_bounds(options), file=sys.stderr)
     discovery = Discovery(
         live,
@@ -223,7 +227,7 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
         progress=_progress,
         ask=_asker() if args.confirm or config.confirm else None,
     )
-    plan = discovery.run(seed, run)
+    plan = discovery.run(seed, run) if prior is None else discovery.resume(prior, run)
     if options.dry_run:
         print(term.dial_plan(discovery.candidates, plan.findings))
         return 0
@@ -247,6 +251,28 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
     for path in written:
         print(f"written   {path}")
     return 1 if any(f.severity == "critical" for f in plan.findings) else 0
+
+
+def _prior_run(args: argparse.Namespace, store: RunStore) -> Plan | None:
+    """The stored plan `--continue` names, or `None` for an ordinary run (0043).
+
+    `--continue` with no value means the latest, which is what somebody who
+    has just pressed ctrl-c wants. A plan that finished is allowed too: that
+    is how `--continue --depth 4` widens a run that stopped at 2, and refusing
+    it would make the flag mean "only after a crash" rather than "carry on".
+    """
+    if args.resume is None:
+        return None
+    try:
+        prior = store.load(args.resume or "latest")
+    except StoreError as problem:
+        raise CliError(str(problem)) from problem
+    if args.seed and args.seed != prior.run.seed:
+        raise CliError(
+            f"--continue carries on from {prior.run.run_id}, whose seed was "
+            f"{prior.run.seed}; drop the seed argument or start a fresh run"
+        )
+    return prior
 
 
 def _progress(line: str) -> None:
@@ -670,6 +696,20 @@ def _parser() -> argparse.ArgumentParser:
     common(plan)
     login(plan)
     plan.add_argument("seed", nargs="?", default="", help="the switch to start from")
+    plan.add_argument(
+        "--continue",
+        dest="resume",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="RUN",
+        help=(
+            "carry on from a stored run instead of starting over: every device it "
+            "already read stays read and is not dialled again. No value means the "
+            "latest run. Widen the scope at the same time to read what the old "
+            "limits refused, e.g. --continue --depth 4 (decision 0043)"
+        ),
+    )
     _artifact_arguments(plan)
     plan.add_argument(
         "--with-routes",

@@ -161,6 +161,8 @@ netmapper commands                # every command it would send, as a file
 - **`plan`** logs in to the seed, learns every fabric member from that one
   session, follows LLDP two hops further, and writes the plan plus a snapshot.
   Exits 1 when something critical is on the plan, 2 when it could not start.
+  Stop a long one with ctrl-c and it still writes what it got; `plan --continue`
+  then reads the rest without dialling any of it twice.
 - **`find`** takes a MAC, an IP or a host name - names go through DNS - and
   asks the switches where it is, live. Nothing about end devices is ever stored.
 - **`drift`** compares two stored runs: devices and links that came and went,
@@ -177,6 +179,7 @@ netmapper commands                # every command it would send, as a file
 
 | | |
 |---|---|
+| `--continue [RUN]` | carry on from a stored run: what it read stays read. No value means the latest |
 | `--dry-run` | read the seed, print what a real run would dial, stop. One session |
 | `--scope WORD` | `seed`, `fabric`, `site` or `estate` - a coherent set of limits in one word |
 | `--confirm` | ask before each wave: `y`, `a` for all the rest, `n` to stop |

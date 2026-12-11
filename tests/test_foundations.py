@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from netmapper import layout, oui, site
+from netmapper import collect, layout, oui, site
 from netmapper.config import ConfigError, credentials, load
 from netmapper.graph import Graph
 from netmapper.layout import arrange
@@ -585,3 +585,24 @@ def test_a_bundle_of_eight_still_leaves_every_box_it_names() -> None:
     # And they are still eight distinct lines, not eight copies of one.
     starts = {placed[id(link)][0] for link in bundle}
     assert len(starts) == 8
+
+
+@pytest.mark.parametrize(
+    ("seconds", "said"),
+    [
+        (5, "5s"),
+        (59, "59s"),
+        (60, "1m"),
+        (95, "1m 35s"),
+        (3600, "1h"),
+        (5400, "1h 30m"),
+        (86400, "1d"),
+        (90000, "1d 1h"),  # 90000 - 86400 is exactly an hour
+    ],
+)
+def test_a_duration_is_said_in_two_units_at_most(seconds: int, said: str) -> None:
+    """Largest first, and never more than two: the point is to be read at a
+    glance. It covers days because it also says how old a continued plan is,
+    and `3652645m` is not an answer to that question (0043).
+    """
+    assert collect.spoken(seconds) == said

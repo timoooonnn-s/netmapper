@@ -150,6 +150,15 @@ class Scope:
         self.gear: set[int] = set()  # id() of devices LLDP called network gear
         self._refused: dict[str, list[str]] = {}  # why -> device labels
 
+    def restore(self, hops: dict[int, int]) -> None:
+        """Hop counts worked out from a stored plan, for a resumed run (0043).
+
+        A device whose distance is restored is one the gates can judge. One
+        that is missing from this - nothing in the stored plan's links reaches
+        it - stays unplaced, which `_unplaced_gate` already has an answer for.
+        """
+        self.hops.update(hops)
+
     def start_at(self, seed: Device) -> None:
         """The seed is hop zero, and the only device no gate applies to."""
         self.hops[id(seed)] = 0

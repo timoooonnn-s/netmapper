@@ -56,6 +56,11 @@ def run(args: list[str], plans: Path, dialler: Estate | None = None) -> int:
     return main([*args, "--out", str(plans), "--config", str(config)], dialler=dialler)
 
 
+def estate_of(folders: dict[str, str]) -> Estate:
+    """A fresh estate of the same captures: the switches, the next time you dial."""
+    return Estate(folders=dict(folders))
+
+
 def files(plans: Path, pattern: str) -> list[Path]:
     return sorted(plans.rglob(pattern))
 
@@ -443,3 +448,41 @@ def test_an_estimate_is_only_offered_when_it_is_worth_saying(
     monkeypatch.setattr("builtins.input", lambda _: "y")
     cli._asker()(2, _wave(3), 95)
     assert "about 1m 35s" in capsys.readouterr().err
+
+
+def test_continue_carries_on_from_the_last_run(lab: Estate, plans: Path) -> None:
+    """`--continue` with no value means the latest, which is what somebody who
+    has just pressed ctrl-c wants to type (0043).
+    """
+    run(["plan", SEED, "--scope", "seed"], plans, lab)
+    run(["plan", "--continue", "--depth", "3"], plans, estate_of(LAB))
+    latest = sorted(plans.iterdir())[-1]
+    stored = json.loads((latest / "run.json").read_text())
+    assert stored["run"]["continued_from"] == sorted(p.name for p in plans.iterdir())[0]
+    assert len([d for d in stored["devices"] if d["status"] == "read"]) == 4
+
+
+def test_continue_does_not_overwrite_the_run_it_came_from(lab: Estate, plans: Path) -> None:
+    """Drift compares one run against the one before it, so a continue that
+    replaced its own starting point would destroy the history it needs.
+    """
+    run(["plan", SEED, "--scope", "seed"], plans, lab)
+    first = sorted(plans.iterdir())[0]
+    before = (first / "run.json").read_text()
+
+    run(["plan", "--continue"], plans, estate_of(LAB))
+    assert (first / "run.json").read_text() == before
+    assert len(list(plans.iterdir())) == 2
+
+
+def test_continue_refuses_a_different_seed(lab: Estate, plans: Path) -> None:
+    """A plan is a walk out from one switch. Continuing it from somewhere else
+    is a new run wearing the old one's name, and the devices would be merged
+    with hop counts measured from a point they were never measured from.
+    """
+    run(["plan", SEED, "--scope", "seed"], plans, lab)
+    assert run(["plan", "10.99.0.14", "--continue"], plans, estate_of(LAB)) == 2
+
+
+def test_continue_with_no_stored_run_says_so(plans: Path) -> None:
+    assert run(["plan", "--continue"], plans, estate_of(LAB)) == 2

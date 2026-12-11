@@ -25,6 +25,7 @@ A device it never managed to read is still on the plan, with the reason.
 
 | flag | what it does |
 |---|---|
+| `--continue [RUN]` | carry on from a stored run instead of starting over. No value means the latest. See [carrying on](#carrying-on-from-a-stopped-run) |
 | `--dry-run` | log in to the seed, print every device a real run would dial next and why, and stop. One session, no files written |
 | `--scope WORD` | one word for a set of limits: `seed`, `fabric`, `site` or `estate`. Every other flag still wins |
 | `--confirm` | ask before each wave of logins: `y` this one, `a` all the rest, `n` stop and keep what was read, `l` list them |
@@ -59,6 +60,48 @@ no files were written. Drop --dry-run to do it, or narrow it first:
 | `fabric` | the fabric | every fabric member read properly. No LLDP crawl at all |
 | `site` | bounded | the fabric and its neighbours, but only at the site the seed turns out to be at. Worked out *after* the seed is read, because a site comes from a name and a seed is usually an address |
 | `estate` | up to the cap | as far as the hop limits allow. The default |
+
+### Carrying on from a stopped run
+
+A run of four hundred devices takes a while, and the normal way to work with
+one is to watch it, stop it, look at the plan, and then want the rest.
+
+```
+netmapper plan 10.0.0.1          # ctrl-c twenty minutes in
+netmapper plan --continue        # read the rest; what it read stays read
+```
+
+`--continue` takes the stored run as its starting state. Every device that was
+read stays read and is **not dialled again**; the waves pick up from the ones
+that were only ever seen. With nothing left to read it opens no session at all.
+
+With no value it continues the latest run. Give a run id to continue a
+different one.
+
+**Widening is the other half of it.** The scope gates are applied to the
+stored devices exactly as they are to new ones, so raising a limit reads what
+the old one refused and nothing else:
+
+```
+netmapper plan 10.0.0.1 --depth 2     # finished, and said what it left out
+netmapper plan --continue --depth 4   # go and get it
+```
+
+| | |
+| --- | --- |
+| what it re-reads | nothing. Not even the seed |
+| where the fabric roster comes from | the stored plan: a device with an SPB system id that IS-IS named |
+| where the hop counts come from | breadth-first over the stored links, which is the same answer a fresh run computes |
+| where it is saved | a **new** run of its own. The run it came from is left alone, because `drift` needs it |
+| continuing a run that finished | allowed, and free if there is nothing left to do |
+| continuing with a different seed | refused: a plan is a walk out from one switch |
+
+**It does not check whether the network changed.** The plan it continues from
+is a snapshot of a moment, and the half it did not read is as old as that
+snapshot. A continued run records `continued_from`, and one that carries on
+from a plan more than six hours old puts a `carried-over` warning on the plan
+saying how many devices came from when (0005, 0043). For a plan that is all of
+one moment, run it fresh.
 
 ### Scope: how far it goes
 
@@ -127,7 +170,9 @@ timings are what the next wave's estimate is made of.
 **A run that stops early still writes its plan.** A spent `--for` budget, a
 declined wave and ctrl-C all end the same way: what was read is saved, and the
 plan carries a `run-stopped` finding saying why and how much is missing. Nothing
-is thrown away for having been interrupted.
+is thrown away for having been interrupted - and `netmapper plan --continue`
+reads the rest without dialling any of it again, see
+[carrying on](#carrying-on-from-a-stopped-run).
 
 ### Output
 
@@ -543,7 +588,8 @@ devices it is about, the evidence, and what to do.
 | rule | severity | when |
 |---|---|---|
 | `out-of-scope` | info | devices a limit kept netmapper out of, and which limit - a hop count, an area, a site, or the `[dial]` pattern that named them |
-| `run-stopped` | warning | the run ended before it ran out of devices: a spent `--for` budget, a declined wave, or ctrl-C. The plan is real, there is less of it |
+| `run-stopped` | warning | the run ended before it ran out of devices: a spent `--for` budget, a declined wave, or ctrl-C. The plan is real, there is less of it. `--continue` picks it up |
+| `carried-over` | warning | a `--continue` from a plan more than six hours old: some of these devices were read then, not now |
 
 ---
 

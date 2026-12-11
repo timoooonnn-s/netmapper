@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -52,6 +53,11 @@ from .platforms import PLATFORMS
 from .platforms.base import Claim, Collected, FabricMember, Platform, Runner
 from .scope import Candidate, Options, Scope
 from .site import UNNAMED
+
+# A continued run older than this says so on the plan: carrying on an hour
+# later is the point of the feature, carrying on next week makes a plan out of
+# two different days that does not look like two (0043).
+STALE_AFTER = 6 * 60 * 60  # seconds
 
 
 class DialFailed(Exception):
@@ -160,6 +166,17 @@ class Index:
             return None
         return self._by_name.get(key)
 
+    def by_handle(self, text: str) -> Device | None:
+        """The device something typed on a command line names: address or name.
+
+        What a seed is, in other words. A seed is re-keyed to its system id
+        once it has been read, so after a run it is no longer findable by the
+        string somebody typed to reach it - but its address is still indexed.
+        """
+        if not text:
+            return None
+        return self._by_address.get(text) or self.by_name(text) or self.by_id(text)
+
     def by_id(self, device_id: str) -> Device | None:
         return next((device for device in self.devices if device.id == device_id), None)
 
@@ -219,6 +236,10 @@ class Discovery:
         self._done = 0  # devices finished in this wave
         self._wave_size = 0  # devices in this wave
         self.candidates: list[Candidate] = []  # what a dry run would do next
+        # What a resumed run started from: empty for a fresh one (0043).
+        self._prior: Plan | None = None
+        self._prior_links: list[Link] = []
+        self._carried: list[Device] = []  # read before this run began, not by it
         self.stopped = ""  # why the run ended early, if it did
 
     # ------------------------------------------------------------------- the run
@@ -235,7 +256,10 @@ class Discovery:
         first = self.index.add(Device(id=seed, mgmt_address=seed))
         self.scope.start_at(first)
         self._waves(self._within_sessions([first]))
+        return self._finish(info)
 
+    def _finish(self, info: RunInfo) -> Plan:
+        """The same ending for a fresh run and a resumed one."""
         read = sum(1 for device in self.index.devices if device.status is Status.READ)
         self._say(f"read {read} of {len(self.index.devices)} devices in {self.sessions} session(s)")
 
@@ -245,6 +269,54 @@ class Discovery:
         info.stopped = self.stopped
         info.counts = _counts(self.index.devices, links)
         return Plan(run=info, devices=devices, links=links, findings=self._findings())
+
+    def resume(self, prior: Plan, run: RunInfo | None = None) -> Plan:
+        """Carry on from a stored plan instead of starting over (0043).
+
+        A run that was stopped - by ctrl-c, by a time budget, by somebody
+        declining a wave - already knows most of an estate. Reading it all
+        again to get at the rest is hours of sessions for nothing, so this
+        takes the stored plan as the starting state: every device that was
+        read stays read and is never dialled again, and the waves pick up from
+        the ones that were only ever seen.
+
+        It opens no session to anything it already has, the seed included. The
+        fabric roster and the hop counts both come back out of the stored plan
+        rather than off the wire, which is what makes that possible - and what
+        makes the age of the plan matter, so the run says how old it is and
+        puts a finding on anything stale (0005: a reading has a date on it).
+
+        Widening is the other half of this. `--continue --depth 4` on a plan
+        that finished at 2 reads what the old limit refused and nothing else,
+        because the scope gates are applied to the stored devices exactly as
+        they are to new ones.
+        """
+        info = run or RunInfo(
+            run_id=datetime.now(UTC).astimezone().strftime("%Y-%m-%dT%H-%M-%S"),
+            started=_now(),
+            seed=prior.run.seed,
+        )
+        info.seed = info.seed or prior.run.seed
+        info.continued_from = prior.run.run_id
+
+        self._began = time.monotonic()
+        self._prior_links = list(prior.links)
+        self._prior = prior
+        # Taken now, because the plan being continued shares its Device objects
+        # with this run: read one of them here and it is read over there too.
+        self._carried = [d for d in prior.devices.values() if d.status is Status.READ]
+        for device in prior.devices.values():
+            self.index.add(device)
+        self.roster.update(_roster_of(prior))
+        self.scope.restore(_hops_of(prior, self.index))
+
+        read = [d for d in self.index.devices if d.status is Status.READ]
+        self._say(
+            f"continuing {prior.run.run_id}: {len(read)} device(s) already read"
+            f"{_aged(prior)}, {len(self.index.devices) - len(read)} seen but not read"
+        )
+        self._waves(self._within_sessions(self._next_wave()))
+        return self._finish(info)
 
     def _waves(self, wave: list[Device]) -> None:
         """Read wave after wave until there is nobody left, or somebody stops it.
@@ -346,7 +418,34 @@ class Discovery:
         return f", about {spoken(seconds)}" if seconds >= 30 else ""
 
     def _findings(self) -> list[Finding]:
-        return [*self._stopped_findings(), *self.scope.findings()]
+        return [*self._stopped_findings(), *self._stale_findings(), *self.scope.findings()]
+
+    def _stale_findings(self) -> list[Finding]:
+        """A continued run says how old the half of it that it did not read is.
+
+        Carrying on an hour later is what this is for and needs no comment.
+        Carrying on next week merges last week's readings with today's into one
+        plan that claims to be one sweep of the estate, and nothing in the
+        output would otherwise say which half is which. 0005 says a reading
+        carries where it came from; this says *when* (0043).
+        """
+        if self._prior is None:
+            return []
+        age = _age_of(self._prior)
+        if age is None or age < STALE_AFTER:
+            return []
+        return [
+            Finding(
+                rule="carried-over",
+                severity="warning",
+                title=(
+                    f"{len(self._carried)} device(s) were read {spoken(age)} ago, not in this run"
+                ),
+                evidence=f"carried over from {self._prior.run.run_id}",
+                advice="They are on the plan as they were then. Run it fresh for a plan "
+                "that is all of one moment.",
+            )
+        ]
 
     def _stopped_findings(self) -> list[Finding]:
         """A plan that is not the whole picture says so on itself, not in a log."""
@@ -740,7 +839,10 @@ class Discovery:
         end (an IS-IS adjacency, a vIST) then joins the link that is already
         there instead of starting a parallel one.
         """
-        links: list[Link] = []
+        # Seeded with the links a resumed run already had: `absorb_link` folds
+        # a new claim onto a link that is there rather than starting a second
+        # one beside it, so a cable read twice is still one cable (0043).
+        links: list[Link] = list(self._prior_links)
         ordered = sorted(self.reports, key=lambda r: (not r.claim.remote_port, order(r)))
         for report in ordered:
             target = self.index.resolve(report.claim)
@@ -773,15 +875,26 @@ class Discovery:
 def spoken(seconds: float) -> str:
     """`90` -> `1m 30s`. For a bound a person is about to agree to.
 
-    Public because the command line prints the same bounds this module enforces,
-    and two functions that round seconds slightly differently is how a run comes
-    to promise `5m` and report `4m 60s`.
+    Two units at most, largest first, because the point is to be read at a
+    glance and nobody needs the seconds on a figure in days.
+
+    Public because the command line prints the same bounds this module
+    enforces, and two functions that round seconds slightly differently is how
+    a run comes to promise `5m` and report `4m 60s`. It covers days because it
+    also says how old a continued plan is, and `3652645m` is not an answer to
+    that question (0043).
     """
     whole = round(seconds)
     if whole < 60:
         return f"{whole}s"
-    minutes, rest = divmod(whole, 60)
-    return f"{minutes}m" if not rest else f"{minutes}m {rest}s"
+    if whole < 3600:
+        minutes, rest = divmod(whole, 60)
+        return f"{minutes}m" if not rest else f"{minutes}m {rest}s"
+    if whole < 86400:
+        hours, rest = divmod(whole, 3600)
+        return f"{hours}h" if rest < 60 else f"{hours}h {rest // 60}m"
+    days, rest = divmod(whole, 86400)
+    return f"{days}d" if rest < 3600 else f"{days}d {rest // 3600}h"
 
 
 def _guessed_role(options: Options, device: Device) -> str:
@@ -797,6 +910,92 @@ def _described_as(platforms: Sequence[Platform], device: Device) -> str:
     return next(
         (platform.key for platform in platforms if platform.identifies(device.description)), ""
     )
+
+
+def _roster_of(prior: Plan) -> dict[str, FabricMember]:
+    """The fabric's membership, back out of a stored plan (0043).
+
+    A member is a device with an SPB system id that IS-IS put on the plan. The
+    nickname is the tell: it exists only in the link state database, so a box
+    that has one was named by the fabric and not merely guessed at over LLDP.
+    A device read through a Fabric Engine session is a member too - it answered
+    `show isis spbm`, which is the same database.
+
+    Taking this from the plan rather than from a fresh login is what lets a
+    resume open no session it does not need. The cost is that membership is as
+    old as the plan, which is why `_aged` exists.
+    """
+    return {
+        device.system_id: FabricMember(
+            system_id=device.system_id,
+            host_name=device.name,
+            nickname=device.nickname,
+            area=device.area,
+        )
+        for device in prior.devices.values()
+        if device.system_id and (device.nickname or _named_by_isis(device))
+    }
+
+
+def _named_by_isis(device: Device) -> bool:
+    return any(item.source is Source.ISIS for item in device.evidence)
+
+
+def _hops_of(prior: Plan, index: Index) -> dict[int, int]:
+    """How far out each stored device is, breadth-first over the stored links.
+
+    Hop counts are not in the snapshot and should not be: they are a fact about
+    one run's walk, not about the network, and a number on disk that nobody can
+    check is a number that goes stale silently. The links are in the snapshot,
+    and the distance follows from them.
+
+    This is the same answer a fresh run computes. `_place` writes down the
+    first reporter's distance plus one, and waves are breadth-first, so the
+    first device to name something is always the nearest one that could - which
+    is what a breadth-first search finds. A device no link reaches keeps no
+    distance at all, which is the honest answer and the one `_unplaced_gate`
+    is written for (0037).
+    """
+    seed = index.by_handle(prior.run.seed)
+    if seed is None:
+        return {}
+    adjacent: dict[str, list[str]] = {}
+    for link in prior.links:
+        adjacent.setdefault(link.a, []).append(link.b)
+        adjacent.setdefault(link.b, []).append(link.a)
+
+    hops: dict[int, int] = {}
+    distance = {seed.id: 0}
+    queue = deque([seed.id])
+    while queue:
+        here = queue.popleft()
+        for there in adjacent.get(here, ()):
+            if there not in distance:
+                distance[there] = distance[here] + 1
+                queue.append(there)
+    for device_id, far in distance.items():
+        device = index.by_id(device_id)
+        if device is not None:
+            hops[id(device)] = far
+    return hops
+
+
+def _age_of(prior: Plan) -> float | None:
+    """Seconds since the plan being continued was read, or `None` if it will not say."""
+    when = prior.run.finished or prior.run.started
+    try:
+        then = datetime.fromisoformat(when)
+    except ValueError:
+        return None
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - then).total_seconds()
+
+
+def _aged(prior: Plan) -> str:
+    """How old the plan being continued is, in words, or "" if it will not say."""
+    age = _age_of(prior)
+    return f", read {spoken(age)} ago" if age is not None else ""
 
 
 def _counts(devices: Iterable[Device], links: Sequence[Link]) -> dict[str, int]:

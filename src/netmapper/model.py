@@ -350,6 +350,9 @@ class RunInfo:
     # budget, somebody declining a wave, or ctrl-c. Empty means it finished.
     # A plan with this set is still a plan - it says so on itself (0036).
     stopped: str = ""
+    # The run this one carried on from, if it did: `--continue` (0043). The
+    # chain is kept so a plan can say it is not one sweep of the estate.
+    continued_from: str = ""
 
     @property
     def complete(self) -> bool:

@@ -206,6 +206,8 @@ def _plan(args: argparse.Namespace, dialler: Dialler | None) -> int:
         ran_as=who.username if who is not None else getpass.getuser(),
         host=socket.gethostname(),
         tool_version=TOOL_VERSION,
+        trigger="scheduled" if args.scheduled else "manual",
+        label=args.label,
     )
     if args.with_routes:
         print(
@@ -369,15 +371,40 @@ def _drift(args: argparse.Namespace, _dialler: Dialler | None) -> int:
     config = _config(args)
     store = RunStore(args.out or config.plans)
     current = store.load(args.run)
-    previous = store.load(args.against) if args.against else store.previous_to(current.run.run_id)
+    if args.against:
+        # Named explicitly, so it is compared as asked: somebody who types a run
+        # id has said which two plans they mean, and this is how an incomplete or
+        # a differently-scoped run is deliberately compared after all.
+        previous: Plan | None = store.load(args.against)
+        skipped: tuple[tuple[str, str], ...] = ()
+    else:
+        baseline = store.baseline_for(current)
+        previous, skipped = baseline.plan, baseline.skipped
     if previous is None:
-        raise CliError(
+        raise CliError(_no_baseline(current, skipped))
+    drift = compare(previous, current, skipped=skipped)
+    print(term.drift_report(drift))
+    return 1 if drift.changes else 0
+
+
+def _no_baseline(current: Plan, skipped: tuple[tuple[str, str], ...]) -> str:
+    """Why there is nothing to compare against, naming what was passed over.
+
+    "There is only one run" and "there are nine runs and none of them asked
+    your question" are different problems with different fixes, and the second
+    one is the common one once something other than a person makes runs.
+    """
+    if not skipped:
+        return (
             f"{current.run.run_id} is the only run there is, so there is nothing to "
             f"compare it against. Drift needs a previous plan (decision 0014)."
         )
-    drift = compare(previous, current)
-    print(term.drift_report(drift))
-    return 1 if drift.changes else 0
+    lines = [
+        f"no earlier run can be compared against {current.run.run_id}. "
+        f"Pass --against RUN to compare one anyway. What was passed over:"
+    ]
+    lines += [f"  {run_id}: {why}" for run_id, why in skipped]
+    return "\n".join(lines)
 
 
 def _commands_view(args: argparse.Namespace, _dialler: Dialler | None) -> int:
@@ -398,7 +425,7 @@ def _commands_view(args: argparse.Namespace, _dialler: Dialler | None) -> int:
 def _runs(args: argparse.Namespace, _dialler: Dialler | None) -> int:
     config = _config(args)
     store = RunStore(args.out or config.plans)
-    print(term.runs(store.list_runs(), str(store.base)))
+    print(term.runs([store.load_info(run_id) for run_id in store.list_runs()], str(store.base)))
     return 0
 
 
@@ -696,6 +723,18 @@ def _parser() -> argparse.ArgumentParser:
     common(plan)
     login(plan)
     plan.add_argument("seed", nargs="?", default="", help="the switch to start from")
+    plan.add_argument(
+        "--label",
+        default="",
+        metavar="TEXT",
+        help='name this run, so it can be found and kept: "before the core swap"',
+    )
+    plan.add_argument(
+        "--scheduled",
+        action="store_true",
+        help="a scheduler started this run, not a person. Recorded on the run; it "
+        "does not change what the run does",
+    )
     plan.add_argument(
         "--continue",
         dest="resume",

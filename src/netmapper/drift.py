@@ -61,6 +61,10 @@ class Drift:
     previous_run: str
     current_run: str
     changes: list[Change] = field(default_factory=list)
+    # Earlier runs that were not used as the baseline, and why - from
+    # `store.Baseline`. Carried on the report so that "compared against the run
+    # before last" is never something a reader has to work out for themselves.
+    skipped: tuple[tuple[str, str], ...] = ()
 
     @property
     def quiet(self) -> bool:
@@ -76,8 +80,12 @@ class Drift:
         return counts
 
 
-def compare(previous: Plan, current: Plan) -> Drift:
-    """Everything that changed from `previous` to `current`, in reading order."""
+def compare(previous: Plan, current: Plan, *, skipped: tuple[tuple[str, str], ...] = ()) -> Drift:
+    """Everything that changed from `previous` to `current`, in reading order.
+
+    `skipped` is passed through from whoever chose the baseline, so the report
+    can say which runs were passed over and why (`store.baseline_for`).
+    """
     pairs, gone, new = _match_devices(previous, current)
     # A device whose id changed takes its links with it: without this, one
     # unchanged cable is reported as one link lost and one link found.
@@ -93,6 +101,7 @@ def compare(previous: Plan, current: Plan) -> Drift:
         previous_run=previous.run.run_id,
         current_run=current.run.run_id,
         changes=changes,
+        skipped=skipped,
     )
 
 

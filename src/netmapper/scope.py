@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .model import Device, Finding, host_of
+from .model import Bounds, Device, Finding, host_of
 from .names import DialRules, RoleRules
 from .platforms.base import FabricMember
 from .site import SiteRules
@@ -104,6 +104,37 @@ class Options:
     # its LLDP said nothing about being one, so it is a node and not an
     # endpoint. The plan's own classification is `cli`'s, after the run.
     role_rules: RoleRules = field(default_factory=RoleRules)
+
+    @property
+    def bounds(self) -> Bounds:
+        """This run's limits, written down for the record.
+
+        `Discovery` stores this on the run when it finishes, which is on
+        purpose: by then `--scope site` has resolved to the site the seed
+        turned out to be at, so what is recorded is what the run actually did
+        rather than what it was asked for in the abstract.
+
+        One definition of what a limit is, in one place. Anything added to
+        `Options` that narrows what a run may reach belongs here and in
+        `Bounds.coverage`, or drift will compare two runs that did not ask the
+        same question.
+        """
+        return Bounds(
+            max_hops=self.max_hops,
+            expand_hops=self.expand_hops,
+            max_sessions=self.max_sessions,
+            read_fabric=self.read_fabric,
+            seed_site_only=self.seed_site_only,
+            with_endpoints=self.with_endpoints,
+            keep_routes=self.keep_routes,
+            areas=tuple(self.areas),
+            sites=tuple(self.sites),
+            dial_only=tuple(pattern.text for pattern in self.dial_rules.only),
+            dial_never=tuple(pattern.text for pattern in self.dial_rules.never),
+            budget_seconds=self.budget_seconds,
+            workers=self.workers,
+            pace=self.pace,
+        )
 
     @property
     def reach(self) -> int:

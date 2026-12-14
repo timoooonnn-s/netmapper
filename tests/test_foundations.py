@@ -9,6 +9,7 @@ file never carries a password.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from netmapper.config import ConfigError, credentials, load
 from netmapper.graph import Graph
 from netmapper.layout import arrange
 from netmapper.model import (
+    Bounds,
     Device,
     Evidence,
     Link,
@@ -34,6 +36,8 @@ from netmapper.model import (
     plan_to_jsonable,
     short_name,
 )
+from netmapper.names import DialRules, parse_patterns
+from netmapper.scope import Options
 from netmapper.site import SitePattern, SiteRules, place, regroup
 from netmapper.store import RunStore, StoreError, safe_name
 
@@ -182,9 +186,10 @@ def test_the_store_keeps_runs_apart_and_finds_the_latest(tmp_path: Path) -> None
     assert store.list_runs() == ["2026-01-01T00-00-00", "2026-02-01T00-00-00"]
     assert store.load().run.run_id == "2026-02-01T00-00-00"
     assert store.load("2026-01").run.run_id == "2026-01-01T00-00-00"
-    previous = store.previous_to("2026-02-01T00-00-00")
-    assert previous is not None
-    assert previous.run.run_id == "2026-01-01T00-00-00"
+    baseline = store.baseline_for(store.load("2026-02-01T00-00-00"))
+    assert baseline.plan is not None
+    assert baseline.plan.run.run_id == "2026-01-01T00-00-00"
+    assert baseline.skipped == ()
 
 
 def test_an_empty_store_says_so_rather_than_failing_oddly(tmp_path: Path) -> None:
@@ -209,7 +214,7 @@ def test_the_store_names_the_runs_it_has_when_the_reference_is_wrong(tmp_path: P
     assert "matches 2 runs" in str(ambiguous.value)
 
     assert store.resolve("previous") == "2026-01-01T00-00-00"
-    assert store.previous_to("2026-01-01T00-00-00") is None
+    assert store.baseline_for(store.load("2026-01-01T00-00-00")).plan is None
 
 
 def test_one_run_is_nothing_to_compare_against(tmp_path: Path) -> None:
@@ -606,3 +611,127 @@ def test_a_duration_is_said_in_two_units_at_most(seconds: int, said: str) -> Non
     and `3652645m` is not an answer to that question (0043).
     """
     assert collect.spoken(seconds) == said
+
+
+# ------------------------------------------------------- run identity (phase 1)
+#
+# The two failures these are written against both produce an enormous, plausible
+# drift report rather than an error, which is why they went unnoticed until
+# something other than a person started making runs.
+
+
+def _stored(store: RunStore, run_id: str, **run_fields: object) -> Plan:
+    """One saved run, with whatever run fields the test is about."""
+    plan = _plan(_device("a", "sw-a"))
+    plan.run.run_id = run_id
+    for key, value in run_fields.items():
+        setattr(plan.run, key, value)
+    store.save(plan)
+    return plan
+
+
+def test_the_limits_a_run_was_given_are_recorded_on_it(tmp_path: Path) -> None:
+    """A limit nobody wrote down is a limit nobody can account for afterwards."""
+    options = Options(
+        max_hops=1,
+        expand_hops=0,
+        areas=("0001",),
+        dial_rules=DialRules(never=parse_patterns(["fw-*"])),
+    )
+    bounds = options.bounds
+
+    assert bounds.max_hops == 1
+    assert bounds.areas == ("0001",)
+    assert bounds.dial_never == ("fw-*",)
+
+    store = RunStore(tmp_path)
+    _stored(store, "2026-01-01T00-00-00", bounds=bounds, trigger="scheduled", label="audit")
+    back = store.load("2026-01-01T00-00-00").run
+
+    assert back.bounds == bounds
+    assert back.trigger == "scheduled"
+    assert back.label == "audit"
+    # And without rebuilding a megabyte of devices, which is what makes looking
+    # past several runs for a baseline affordable.
+    assert store.load_info("2026-01-01T00-00-00").bounds == bounds
+
+
+def test_an_unfinished_run_is_not_a_baseline(tmp_path: Path) -> None:
+    """Diffing against a run that stopped reports what it never reached as gone."""
+    store = RunStore(tmp_path)
+    _stored(store, "2026-01-01T00-00-00")
+    _stored(store, "2026-02-01T00-00-00", stopped="the time budget ran out")
+    current = _stored(store, "2026-03-01T00-00-00")
+
+    baseline = store.baseline_for(current)
+
+    assert baseline.plan is not None
+    assert baseline.plan.run.run_id == "2026-01-01T00-00-00"
+    assert baseline.skipped == (
+        ("2026-02-01T00-00-00", "it did not finish: the time budget ran out"),
+    )
+
+
+def test_a_run_that_asked_a_different_question_is_not_a_baseline(tmp_path: Path) -> None:
+    """The one that will actually happen: a manual look at one switch at 14:00.
+
+    A `--scope seed` run and a nightly sweep are both correct plans. Comparing
+    them reports the whole estate vanishing, and then coming back the next night.
+    """
+    store = RunStore(tmp_path)
+    sweep = Options().bounds
+    one_switch = Options(max_hops=0, read_fabric=False).bounds
+
+    _stored(store, "2026-01-01T00-00-00", bounds=sweep)
+    _stored(store, "2026-01-02T12-00-00", bounds=one_switch, trigger="manual")
+    current = _stored(store, "2026-01-03T00-00-00", bounds=sweep, trigger="scheduled")
+
+    baseline = store.baseline_for(current)
+
+    assert baseline.plan is not None
+    assert baseline.plan.run.run_id == "2026-01-01T00-00-00"
+    assert baseline.skipped == (("2026-01-02T12-00-00", "it was run with different limits"),)
+
+
+def test_a_run_from_another_seed_is_not_a_baseline(tmp_path: Path) -> None:
+    """A plan is a walk out from one switch, so two seeds are two estates (0043)."""
+    store = RunStore(tmp_path)
+    _stored(store, "2026-01-01T00-00-00", seed="other-switch")
+    current = _stored(store, "2026-02-01T00-00-00", seed="s")
+
+    baseline = store.baseline_for(current)
+
+    assert baseline.plan is None
+    assert baseline.skipped == (("2026-01-01T00-00-00", "it started from other-switch, not s"),)
+
+
+def test_a_seed_is_compared_without_caring_about_spacing_or_case(tmp_path: Path) -> None:
+    store = RunStore(tmp_path)
+    _stored(store, "2026-01-01T00-00-00", seed="SW-A ")
+    current = _stored(store, "2026-02-01T00-00-00", seed="sw-a")
+
+    assert store.baseline_for(current).plan is not None
+
+
+def test_pace_and_workers_do_not_stop_two_runs_being_compared(tmp_path: Path) -> None:
+    """They change how long a run takes, not what it is allowed to reach."""
+    store = RunStore(tmp_path)
+    _stored(store, "2026-01-01T00-00-00", bounds=Options(workers=4, pace=0.0).bounds)
+    current = _stored(store, "2026-02-01T00-00-00", bounds=Options(workers=1, pace=2.5).bounds)
+
+    assert store.baseline_for(current).plan is not None
+
+
+def test_an_old_snapshot_without_bounds_still_loads(tmp_path: Path) -> None:
+    """Schema 5 added the bounds; a run written before it is still readable."""
+    store = RunStore(tmp_path)
+    _stored(store, "2026-01-01T00-00-00")
+    path = store.run_dir("2026-01-01T00-00-00") / "run.json"
+    raw = json.loads(path.read_text())
+    del raw["run"]["bounds"]
+    del raw["run"]["trigger"]
+    path.write_text(json.dumps(raw))
+
+    run = store.load("2026-01-01T00-00-00").run
+    assert run.bounds == Bounds()
+    assert run.trigger == "manual"

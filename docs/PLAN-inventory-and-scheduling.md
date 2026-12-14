@@ -1,628 +1,766 @@
-# Plan - the inventory, scheduled runs, and firewalls
+# netmapper - scheduled plans, a shared inventory, and firewalls
 
-**Draft, 2026-12-12.** Not a decision record. This is the shape of the work
-discussed with the owner and the firewall owner, in the order it should be done,
-with the questions that block each part named where they bite.
+**Draft implementation plan, 2026-12-14.** Not a decision record.
 
-Three threads, and they are not independent:
+**Being introduced to this? Start at [§1](#1-why-this-is-happening).** The two
+sections above it are the open asks, kept first so they are not buried.
 
-1. **Scheduled runs**, under a service account with the password from a vault,
-   publishing to a share that a webserver serves.
-2. **An inventory as an input** - the team's existing YAML, spread over several
-   repositories - for the zone a device belongs to, and for devices the network
-   itself will not reveal.
-3. **More platforms**, Check Point first, then Cisco, and a real Junos
-   verification.
-
-Thread 2 is the hinge. Thread 1 without it produces the same single drawing on
-a timer, and thread 3 is not reachable without it - see §2.
+Anything marked **[to confirm]** below is an assumption that has not been checked
+against the estate yet.
 
 ---
 
-## 1. The principle that breaks, and what replaces it
+## What needs you now
 
-0014 says: *netmapper takes nothing but credentials and a seed. No DCIM, no
-IPAM, no inventory file, no spreadsheet.* The reasoning was sound and is worth
-re-reading: an export is someone else's job, stale by an unknown amount, and its
-absence blocks the tool completely.
+Nothing here blocks the phases that are already unblocked (§5). Ordered by how
+much is riding on them.
 
-This plan contradicts it. Not partially - it makes an inventory file an input to
-discovery. So 0014 does not get amended, it gets **superseded**, and the new
-record has to carry a replacement principle rather than just an exception.
+**Q1 - When may a full sweep run, and does the SOC need telling first?**
+*Moved here from QUESTIONS.md and put first, at your request.* This is the one
+that gates the whole scheduled half of the plan, and it is not an engineering
+question.
 
-The replacement principle, which every part of this plan is built to honour:
+What is known: a run is bounded at 200 sessions, four at a time, stopping two
+hops past the seed, and it says so before it opens anything - so a full sweep is
+minutes, not an afternoon. What is not known is what your monitoring alerts on,
+and whether a service account opening up to 200 sessions from one host is a
+thing to do at nine in the morning or out of hours.
+
+Three answers are needed, and they are separable:
+
+- **The window.** An hour, or a range. It becomes the default in
+  `netmapper.toml.example` rather than something each person remembers.
+- **The rate.** If the SOC would rather see a slower sweep than a four-minute
+  one, `workers` and `pace` already exist to do it, and a slower run costs
+  nothing worth having (0021).
+- **The notification.** Whether the SOC is told in advance that this will
+  happen nightly under a service account, and by whom. A sweep that is
+  discovered rather than announced is a conversation nobody wants to have at
+  03:30.
+
+Until this is settled, phases 1-3 proceed unaffected and nothing is scheduled.
+
+**Q2 - The zone vocabulary.** §5.3 proposes the rules; the list of real values is
+yours and the firewall owner's, and the interface test is the quickest way to
+produce it. This is the only thing standing between the reader and working zone
+plans, and the inventory being built right now is good timing for settling it.
+
+**Q3 - How far along is the Check Point repository?** Whether its `prod/hosts` is
+populated decides whether phase 6 starts against real entries or waits. Same
+question for the load balancers, which are not in this layout yet.
+
+**Q4 - Is `hosts` a file or a directory of files**, and does `groups` ever carry
+`data`? The reader will accept both shapes; this only decides whether the group
+files matter at all.
+
+**Q5 - Does `hostname` ever carry a DNS name rather than an address?** The reader
+will accept either and detect which; this is only about whether name resolution
+needs to be in the path.
+
+**Q6 - Are lab plans wanted too, eventually?** Separate runs and a separate drift
+history, which the run identity work of §5.1 already makes possible - but worth
+knowing now, because it is the difference between "lab is excluded" and "lab is a
+second scheduled run".
+
+**Q7 - Does the switch see both firewall cluster members over LLDP?** The §6
+test. This one changes the design rather than a detail.
+
+**Q8 - VSX / virtual systems: yes or no?** Decides whether firewalls are a
+platform module or a model change.
+
+**Q9 - Firewall credentials.** Does the service account reach the firewalls, or
+is that a separate account with separate approval? netmapper has never handled
+more than one credential per run, so if it is separate, that is a design change
+worth knowing about now rather than in phase 6.
+
+**Q10 - A device the inventory names that nothing in the network reports.** Dial
+it anyway, or leave it drawn-but-not-read? My inclination is to dial it - being
+explicitly listed is stronger evidence than a hop count - and to mark on the plan
+that it was reached from the inventory rather than from the network. This affects
+what `--depth` means, so it wants a deliberate answer.
+
+**Q11 - Access control on the published directory**, and whether there is an
+internal pattern to follow.
+
+---
+
+## Settled so far
+
+Answered, so that nothing reads as open twice. The reasoning is in the section
+named beside each.
+
+| | |
+|---|---|
+| The inventory is a **Nornir** inventory, and Nornir is its primary use case | §5.2 |
+| Groups are flat, one per device, and mean the vendor - so no group-to-platform mapping is needed | §5.2 |
+| One git repository per device type, each split into `prod` and `lab`; the platform is declared **per source** | §5.2 |
+| Credentials come from the vault in Python, never from the inventory files | §5.2, §5.4 |
+| `data.category` is the zone field, and it is **mostly empty today** - which is why reporting ships before zone plans | §5.3 |
+| Location stays out of the inventory; netmapper derives it from the host name, and for firewalls from the network | §5.3 |
+| Firewalls will be in the inventory - `checkpoint` is one of the repositories | §6 |
+| Gaia does do LLDP ("peers"), so a firewall may be reachable by the existing crawl | §6 |
+| Run identity is **built** - bounds, trigger and label recorded, and drift will not compare two different questions (0044) | §5.1 |
+| **fabric-weft is yours**, GitHub is canonical, and everything that uses it is your project - so the Gaia session change has a clear owner and needs no coordination | §6 |
+
+---
+
+## 1. Why this is happening
+
+netmapper already solved half of a real problem. A Visio network plan is drawn
+by hand, is wrong within a month, and nobody updates it because updating it is a
+day's work. netmapper draws the plan from the live network instead, in one
+command, read-only.
+
+The half it did not solve: **somebody still has to run it.** A plan generated
+before an audit is stale documentation with extra steps. The tool is one command
+rather than a day of drawing, but it is still a manual task, and so it only
+happens when somebody remembers.
+
+Three things came out of discussing that:
+
+- **Run it on a schedule and publish the result**, so the current plan is a
+  bookmark rather than a task.
+- **One big drawing of the whole network is not what people use.** What actually
+  gets maintained today is one plan per *service zone*, and most of those are
+  built around a firewall. So netmapper has to be able to cut the network into
+  the zones this team actually works in.
+- **The network cannot tell you which zone a device is in.** The naming
+  convention does not carry it. That information exists only in the team's
+  inventory - YAML files spread over several repositories - which is also the
+  direction the team is already moving: away from ten separate config and
+  inventory files, towards one source of truth.
+
+And to draw a zone at all, netmapper has to be able to read the device that
+defines the zone's edge: the firewall. Check Point first, because that is where
+this estate's zone boundaries are and because the firewall owner is behind it.
+
+---
+
+## 2. What is being built
+
+| | |
+|---|---|
+| **Scheduled runs** | Under a service account, password from the vault, on a schedule the SOC has agreed to. Manual runs keep working unchanged. |
+| **The inventory as an input** | netmapper reads the team's existing YAML for the zone a device belongs to - and reports back on where that inventory is wrong or incomplete. |
+| **Zone plans, published** | One nightly run, rendered per zone, written to the share, served by a webserver. Plus an index page and a "what changed last night" summary. |
+| **More platforms** | Check Point first. Then verifying Junos, which is written but has never met a real device. Then Cisco. |
+
+**What this is not**, stated now because it will be asked:
+
+- Not monitoring and not an NMS. No red/green, no alerting, no polling. There is
+  monitoring already.
+- Not configuration management. netmapper only ever sends `show` commands, and
+  that is enforced in three places.
+- Not a replacement for the inventory. It reads the inventory and checks it. It
+  never writes to it.
+- Not a firewall policy tool. It will show a firewall's interfaces and the
+  networks behind them. It will not show rules.
+
+---
+
+## 3. How netmapper works today
+
+You give it one switch and your credentials. It logs in read-only, and because
+this is an SPB fabric, that one login names every member of the fabric. It then
+reads each of those, follows LLDP two hops further to whatever else it finds, and
+marks everything else it heard about but could not read.
+
+It writes one self-contained HTML file (four layers - physical, fabric, routing,
+inventory - over one fixed geometry), one `.drawio` file you can edit, optional
+SVGs, and a `run.json` snapshot. Two commands read that snapshot afterwards:
+`drift` says what changed since the last plan, and `find` says which switch and
+port an end device is on.
+
+The constraints that shape everything below, each with a decision record behind
+it: read-only forever; SSH only; no external source of truth; every output is
+one file that stands alone; credentials never touch disk; and no unattended run.
+
+The last two are what this plan changes.
+
+---
+
+## 4. The principle being changed
+
+Decision 0014 says netmapper takes **nothing but credentials and a seed** - no
+DCIM, no IPAM, no inventory file. The reasoning was good and still is: an export
+is someone else's job, stale by an unknown amount, and depending on it means you
+cannot produce a plan on the day you need one.
+
+Reading the inventory contradicts that. So 0014 is **superseded**, not amended,
+and the new record carries a replacement principle:
 
 > **The network remains the only source of truth about itself.** The inventory
-> says what exists and what somebody calls it. The network says what is true.
-> Where they disagree, the network wins and the plan says so.
+> says what exists and what people call it. The network says what is true. Where
+> they disagree, the network wins and the plan says so.
 
-Three concrete rules follow, and they are testable:
+Four rules make that real, and all four are testable:
 
-- **No field the network can answer comes from the inventory.** Model, release,
-  serial, ports, addresses, neighbours, adjacencies: read, or blank. The
-  inventory never fills a gap in read data. A device the inventory describes and
-  netmapper could not read is an 0005 evidence node like any other, carrying the
-  inventory as its source.
-- **The plan is still producible without the inventory.** Every zone becomes
-  `unzoned`, firewalls fall out of the run, and what is left is exactly the plan
-  netmapper draws today. A missing or unreadable inventory is a loud warning and
-  a degraded plan, never a failed run. This is what keeps 0014's actual
-  argument - *a plan you cannot produce on the day you need one* - satisfied.
-- **The inventory is reported on, every run.** Coverage and disagreement are
-  findings on the plan (§5). A file that is used and never checked is the Visio
-  problem in a smaller box.
-
-### Decision records this plan needs
-
-| Record | What it does |
-|---|---|
-| supersedes **0014** | the inventory as an input, with the principle above |
-| supersedes **0021** | unattended runs: service account, vault, the hours, and that `[dial]` is now the only safety boundary |
-| amends **0011** | Check Point and Cisco are in scope after all; 0011's own closing line ("either comes back in an afternoon if a firewall needs walking") anticipated this |
-| new | the inventory's shape, and which repository owns it |
-| new | zones as a selection axis, not a grouping level |
-| new | run identity: scope and completeness recorded, and what drift may compare |
-| new | retention, and the two lifecycles |
-| new | Check Point: what is read, what is not, and the cluster/VSX model |
-
-Writing these is part of the work, not paperwork after it. Most of what looks
-arbitrary in this repository is load-bearing, and the next person needs the
-reasons.
+1. **No field the network can answer comes from the inventory.** Model, release,
+   serial, ports, addresses, neighbours, adjacencies: read from the device, or
+   left blank. The inventory never fills a gap in read data.
+2. **The plan is still producible without the inventory.** Every zone becomes
+   `unzoned` and the result is exactly the plan netmapper draws today. A missing
+   or unreadable inventory is a loud warning and a reduced plan, never a failed
+   run. This is what keeps 0014's actual argument satisfied.
+3. **The inventory never widens who may be dialled.** `[dial]` stays in
+   `netmapper.toml`, owned by this team. The inventory may name a device and
+   suggest what it is; it can never grant permission to log in to one.
+   Unattended, `[dial]` is the only safety boundary there is, and it must not be
+   something another team can change by committing to their own repository.
+4. **The inventory is reported on, every run.** Coverage and disagreement are
+   findings on the plan (§5.3). An inventory that is consumed and never checked
+   is the Visio problem in a smaller box.
 
 ---
 
-## 2. Why the firewalls force the inventory
+## 5. The work
 
-A Check Point gateway running Gaia is not an LLDP neighbour of the switch in
-front of it in any way netmapper can rely on. So:
+| | Phase | Size | Blocked on |
+|---|---|---|---|
+| 1 | **Run identity** - make scheduled and manual runs safe to mix | small | **done** (0044) |
+| 2 | **Inventory reader** | medium | nothing - the shape is known (§5.2) |
+| 3 | **Inventory reporting**, then zone plans once the field is filled | medium | phase 2; zone plans also on the vocabulary (Q2) |
+| 4 | **Scheduled runs** | small | service account, vault, **the window (Q1)** |
+| 5 | **Publishing: retention and the index** | medium | phases 1 and 4 |
+| 6 | **Check Point** | large | captures; the fabric-weft change is yours to make |
+| 7 | **Junos verification, then Cisco** | medium | a reachable box, captures |
 
-- `collect` reaches new devices only through `Claim`s from a device it already
-  read - LLDP, IS-IS, vIST, MLT, route and ARP hints (`platforms/base.py`).
-- A Gaia gateway produces no LLDP claim, and the switch in front of it reports
-  it, at best, as a MAC and an address on a port: an 0005 evidence node.
-- `Discovery.run(seed)` takes **one** seed.
+Phases 1-3 are useful immediately, by hand, with no server, no schedule and no
+service account. That is where to start regardless of how the other answers go.
 
-So there are exactly two ways to read a firewall, and neither exists today:
+### 5.1 Run identity
 
-- **a) the inventory supplies additional seeds** - each with a platform hint, so
-  it is dialled as what it is (0032's mechanism, driven by a file instead of a
-  neighbour's LLDP description);
-- **b) netmapper promotes an evidence node to a dial candidate** based on an
-  address the switch's ARP table gave it, guessing the platform.
-
-(b) is worse in every way: it guesses, it has no name, and it would dial
-addresses nobody listed. **(a) is the design.** Which means the inventory is
-load-bearing for thread 3, and thread 3 is what the firewall owner is supporting
-the idea for.
-
-It also means `Discovery` grows a real feature: **a run has a seed and a set of
-inventory-supplied additional roots.** The seed stays what it is - the switch the
-walk measures distance from - and roots are dialled directly without being
-reached. Hop counting needs a rule for them: an inventory root is at its own
-distance 0, or it inherits the distance of whatever read device claims it. The
-second is better and matches 0037 ("a roster is not a distance"), but it means a
-root nothing reports stays unplaced, and `_unplaced_gate` already refuses those.
-**This needs settling before implementation** - see Q7.
-
----
-
-## 3. Phase 0 - run identity (do this first, it is a correctness fix)
-
-Scheduled runs plus the manual runs the owner wants to keep will share one run
+**Why.** Scheduled runs and the manual runs we are keeping will share one run
 store and one drift history, and the code cannot currently tell them apart.
+`RunInfo.complete` exists and nothing consults it; `previous_to()` is literally
+"the run immediately before this one"; and a run records its seed but *not* its
+scope, although it prints the bounds before it starts.
 
-Verified in the code:
+So a manual `plan one-switch --scope seed` at 14:00 becomes the 03:00 baseline,
+and that night's drift reports ~190 devices and every link with them as vanished,
+then as reappeared the next night. An incomplete nightly run causes the same
+thing more quietly.
 
-- `store.previous_to()` is "the run immediately before this one". No
-  completeness check.
-- `RunInfo.complete` exists (`model.py:358`) and **nothing consults it**.
-- `RunInfo` records `seed`, `stopped`, `continued_from` - but **not the run's
-  scope**, although `plan` prints the bounds before it starts.
+**Done**, as decision [0044](decisions/0044-a-run-says-what-it-was-asked.md).
 
-Two failures follow, and the second is the more likely:
+`model.Bounds` records the limits a run was given, derived from `scope.Options`
+and stored by `Discovery` when the run finishes - after `--scope site` has
+resolved, so it is what the run actually did. `trigger` says `manual` or
+`scheduled` (`--scheduled`), and `label` names a run for finding and keeping
+(`--label`). `previous_to` is gone: `store.baseline_for` returns the newest
+earlier run that is both complete and comparable, plus every run it passed over
+and why, and `drift` prints that above the report. `--against` still compares
+any two plans you name. `netmapper runs` shows the trigger, the label and an
+incomplete marker, since the information was otherwise invisible.
 
-- An incomplete nightly run becomes the next night's baseline, and that night's
-  drift is noise.
-- A manual `netmapper plan one-switch --scope seed` at 14:00 becomes the 03:00
-  baseline. Drift then reports ~190 devices and every link with them as
-  vanished, then as reappeared the next night.
+Comparable means the same seed and the same `Bounds.coverage` - the limits that
+decide which devices can appear. Workers, pace and the time budget are excluded
+deliberately: they change how long a run takes, not what it may reach.
 
-### Work
+Snapshot schema 5; a run written under 4 still loads and gets the defaults it
+in fact had. Two regression tests drive the original failures end to end: an
+unfinished run is passed over, and a `--scope seed` look between two sweeps no
+longer reports the estate vanishing.
 
-1. **Record the bounds in `RunInfo`.** The numbers already exist and are already
-   printed; they are just not stored. Scope preset, `max_hops`, `expand_hops`,
-   `areas`, `sites`, `read_fabric`, `max_sessions`, and (new) the zones and the
-   inventory revision the run used.
-2. **Tag the run**: `trigger: "manual" | "scheduled"`.
-3. **`previous_to` becomes `baseline_for`**: the most recent run that is
-   complete *and* of comparable scope. "Comparable" needs a definition rather
-   than a heuristic - the honest one is **equal bounds**, with anything else
-   requiring `--against` explicitly.
-4. **`drift` names the run it used and why**, including when it skipped runs and
-   what it skipped. A drift report that silently chose its own baseline is the
-   bug this phase exists to prevent.
-5. **A pinnable run**: a label on a run, so "since the quarterly audit" is
-   possible and so retention can keep it forever (§7).
+This was a correctness fix rather than a feature - both failures were reachable
+by hand - and nothing else in this plan was safe without it.
 
-Schema change to `run.json`. `SCHEMA_VERSION` exists; note that QUESTIONS.md
-records the snapshot is deliberately *not* an interface yet - this phase is
-inside that freedom, and the day the webserver's index reads it, it becomes one.
+### 5.2 The inventory reader
 
-**Size:** small. A day or two, mostly tests. Nothing else in this plan is safe
-without it.
+**Why.** The zone, which is the whole point, and a list of devices to point a run
+at - including ones nothing reports over LLDP.
 
----
+**The shape.** A flat mapping of devices, one block each:
 
-## 4. Phase 1 - the inventory reader
-
-### What it is
-
-The team's existing YAML, in several repositories, checked out on the jump host.
-The owner's constraint is explicit: **no file of netmapper's own.** netmapper
-reads what is already there.
-
-Consequences accepted:
-
-- **PyYAML becomes a dependency.** The jump host has an internal pip mirror, so
-  this is fine for an installed copy. It is *not* free for the bundle (0033):
-  the bundle vendors nothing, and netmiko and paramiko are already "the jump
-  host's own". PyYAML joins that list, and the unpacker should say so the way it
-  already says whether it found fabric-weft.
-- **netmapper does not fetch.** No git, no network. It reads paths. The
-  scheduled wrapper does the `git pull`, the same way it fetches the password
-  from the vault. This keeps "no call leaves the host" intact and keeps netmapper
-  a tool rather than a pipeline.
-- **The inventory's shape is not netmapper's to define, and that is a risk.**
-  If a repository reshapes its YAML, netmapper breaks - and silently, because an
-  absent zone field and an unparseable one look identical downstream. So the
-  reader **validates and complains loudly**: an unknown shape is a named error
-  with the file and the key, not a device quietly missing a zone.
-
-### Module
-
-New: `src/netmapper/inventory.py`. It is the only place that knows the YAML
-shape, and it produces one flat, netmapper-shaped thing:
-
-```python
-@dataclass(frozen=True)
-class Entry:
-    name: str                   # the host name as the inventory spells it
-    address: str = ""           # if the file carries one
-    zone: str = ""              # the field this whole thread exists for
-    platform: str = ""          # a hint, for dialling (0032)
-    role: str = ""              # if the file says; else names.py decides
-    site: str = ""              # if the file says; else site.py decides
-    source: str = ""            # which file and which repository, for evidence
-    extra: Mapping[str, str] = ...   # kept, unparsed, for `show`
-
-@dataclass(frozen=True)
-class Inventory:
-    entries: tuple[Entry, ...]
-    sources: tuple[Source, ...]      # path, revision if cheaply available, count
-    problems: tuple[str, ...]        # what did not parse, named
+```yaml
+xy-02-s55-01:
+  hostname: 10.2.89.87          # an ADDRESS, despite the key's name
+  groups:
+    - extreme-fabric-engine     # what it is - the platform hint
+  data:
+    category: zmi               # the zone
 ```
 
-Configuration in `netmapper.toml`, several sources because there are several
-repositories:
+Which gives netmapper the four things it needs, and nothing it should not take:
+
+| netmapper wants | comes from | note |
+|---|---|---|
+| name | the **top-level key** | the short host name |
+| address | `hostname` | the key says name, the value is an address. Accept either and detect which |
+| platform hint | **the source it came from** | one git repository per device type, so the source declares it |
+| zone | `data.category` | **[to confirm]** - see below |
+
+This is a **Nornir** inventory, and Nornir is its primary use case - the backup
+project reads the same files. netmapper is a second reader of somebody else's
+file, and that shapes every decision below: it reads what is there, forces no
+change on the shape, and never writes.
+
+**The sources.** One git repository per device type - `extreme`, `checkpoint`,
+`juniper`, `cisco` - and each split by environment:
+
+```
+extreme/
+  prod/{hosts,groups}
+  lab/{hosts,groups}
+checkpoint/
+  prod/{hosts,groups}
+  ...
+```
+
+Two useful consequences:
+
+- **The platform comes from the source, not from the group names.** A device in
+  the `checkpoint` repository is a Check Point box. So netmapper does not need a
+  group-name-to-platform mapping at all; each source declares what it supplies.
+  The Nornir group is then a free **cross-check** - a device in the `juniper`
+  repository whose group says `extreme-fabric-engine` is a mistake worth
+  reporting, and that costs nothing to look for.
+- **`prod` and `lab` are separate sources**, which keeps a lab switch out of a
+  production plan without anybody having to remember.
+
+So a source is a directory, a platform and an environment:
 
 ```toml
 [[inventory]]
-path = "/opt/inventory/core-switches/devices"   # a file or a directory
+path = "/opt/inventory/extreme/prod"
+platform = "fabric_engine"
+environment = "prod"
+zone_key = "data.category"
 ```
 
-Rules the reader needs, each of which is a real case:
+Eight or so blocks rather than a glob: each one declares what it is, so a source
+that cannot be read is a named error instead of a silently smaller plan. The
+reader accepts `hosts` as either a file or a directory of files, because that is
+cheap and the layout is still being built.
 
-- **A device in more than one source.** Will happen. Either the sources are
-  ordered and the first wins, or a conflict is an error. Ordered-and-first-wins,
-  with a warning naming both files, is the usable one.
-- **A device with no zone.** Will happen - the owner said some devices are not
-  in there at all. `unzoned`, and counted.
-- **A device in more than one zone.** Needs an answer; see Q4.
-- **A name the network never produced**, and a device the network produced that
-  the inventory never named. Both are coverage findings (§5), not errors.
+**What.** One new module, `inventory.py` - the only place in netmapper that
+knows this shape. It produces a flat list of entries: name, address, zone,
+platform hint, source file, and whatever else the block carried, kept verbatim so
+`netmapper show` can print it as evidence.
 
-### Matching inventory to reality
+Configured per source, because there are several repositories:
 
-The reader produces names. `collect.Index` resolves by system id, name, handle
-and address (`collect.py:123-193`). Matching has to be careful and is where the
-bugs will be:
-
-- Short name versus FQDN - `model.short_name` exists and is the right tool.
-- Case.
-- A device whose inventory name and whose configured host name differ. Match on
-  address as a second axis, and **report** a name mismatch rather than silently
-  preferring one: that is exactly the disagreement the inventory wants to learn
-  about.
-
-**Size:** medium, and it is almost all edge cases rather than structure. Blocked
-on Q1 (the schema) - I cannot write the reader against a shape I have not seen.
-
----
-
-## 5. Phase 2 - zones, and reporting on the inventory
-
-### Zones are a selection axis, not a grouping level
-
-`site.py` already nests site (outer) × SPB area (inner). A third nesting axis on
-one canvas is unreadable. So:
-
-> A zone plan is **the devices in zone X, grouped by site and SPB area as
-> usual.**
-
-This means `site.py` is untouched, and `--per-zone` reuses the `_only()` path
-that `--per-site` already uses in `cli.py:519`. The zone is a filter over one
-run's devices, and nothing about the geometry changes.
-
-Two flags, mirroring what exists:
-
-- `--zone NAME` (repeatable) - render only these zones.
-- `--per-zone` - the whole plan, plus one set of artifacts per zone. Exactly
-  what `--per-site` does, for the axis people actually maintain plans along.
-
-A device in a zone the plan is not rendering, but cabled to one that is, stays
-drawn as its neighbour - the same way a cross-site link is drawn today.
-
-### `--scope zone`?
-
-Tempting and probably wrong for v1. `--scope` limits **what is read**; zones
-should limit **what is drawn**, because one nightly sweep rendered N ways is the
-whole point (§6) and a per-zone *read* would multiply logins by N. A zone as a
-read limit can come later if someone wants a cheap single-zone manual run.
-
-### Reporting on the inventory - the part that keeps it alive
-
-This is the highest-value, lowest-cost item in the whole plan, and it is what
-makes reusing the team's shared YAML better than a file of netmapper's own.
-Findings are already annotations on the plan (DESIGN §7), and `rules.py` is
-where they live.
-
-**Coverage**, every run, one finding and one line on the index:
-
-> the inventory names 212 devices; this run read 198 of them; 14 named in the
-> inventory were never seen; 23 devices seen are in no zone.
-
-**Disagreement**, as rules:
-
-- `zone_disagrees` - a device the inventory puts in zone A whose every neighbour
-  is in zone B. Either the file is stale or something is cabled somewhere
-  surprising. Both are worth a look, and this is the rule the firewall owner
-  will care about most.
-- `inventory_name_mismatch` - matched on address, names differ.
-- `inventory_absent` - a read device no source names. The honest "your source of
-  truth has a hole here", generated by the tool that found the hole.
-- `inventory_unseen` - named in a source, never seen by any run. Decommissioned,
-  misnamed, or genuinely unreachable; netmapper cannot tell which, and should
-  say that rather than pick.
-
-The last two are the ones that turn this from "netmapper consumes the inventory"
-into "netmapper improves it", which is the argument for the single-source-of-truth
-direction the team has chosen.
-
-**Size:** small-to-medium, and mostly `rules.py`, which is a well-worn pattern
-in this repository.
-
----
-
-## 6. Phase 3 - scheduled runs
-
-### Credentials: no code
-
-`config.py` already refuses anything password-shaped on disk;
-`NETMAPPER_PASSWORD` and `--no-prompt` already exist. So the vault integration
-is a wrapper script, and netmapper never learns what a vault is:
-
-```bash
-NETMAPPER_PASSWORD="$(vault read -field=password ...)" \
-  netmapper plan "$SEED" --no-prompt --out-dir /share/netmapper/...
+```toml
+[[inventory]]
+path = "/opt/inventory/core-switches/hosts.yaml"
 ```
 
-Keep it that way. The wrapper also does the `git pull` of the inventory
-repositories, and it is the right place for both because both are the estate's
-business and neither is netmapper's.
+**Decisions inside it:**
 
-### What unattended changes
+- **Group data is resolved, but the nesting is flat.** Groups currently carry
+  the vendor and one or two global settings, each device is in exactly one
+  group, and nothing nests. So the inheritance netmapper has to honour is a
+  single level: host data over group data over defaults. It is still *resolved*
+  rather than ignored, because a zone set once at group level must not read as
+  "no zone" - that would be a silent wrong answer rather than a visible gap - but
+  this is a few lines, not a resolution engine.
+- **Read it with PyYAML, not by importing Nornir.** Nornir is an execution
+  framework for running tasks against devices; netmapper needs four fields and
+  already has its own session layer and its own read-only guard. Pulling in a
+  task runner to read a YAML file is the wrong dependency, and with flat groups
+  there is no inheritance subtlety left to get wrong.
+- **Credentials are not in these files** - they come from the vault in Python,
+  the same way netmapper's will. The reader still takes the four fields above
+  and nothing else, and still warns if it ever meets a `username` or `password`
+  key, because the format permits them and the guarantee should not depend on
+  nobody ever adding one.
+- **The zone key is configurable.** netmapper is the second reader of this file,
+  so it does not get to rename anything in it:
 
-- **`--confirm` is meaningless.** Nobody is there to answer. So `[dial]` stops
-  being a convenience and becomes the only safety boundary, and the superseding
-  record for 0021 has to say that in those words.
-- **An unattended run should be opted into explicitly**, not merely happen
-  because cron called it. A `[schedule] unattended = true` in config, or a
-  `--unattended` flag that is required when there is no TTY, so that a scheduled
-  run is a thing somebody wrote down rather than a thing that works by accident.
-- **`--continue` stays human-only.** 0043's six-hour staleness warning exists
-  because a continued run merges two moments; unattended, nobody reads the
-  warning.
-- **Exit codes.** `plan` exits 1 when something critical is on the plan. Under
-  cron that mails you nightly until it is ignored. Needs a quiet mode: succeed
-  unless the *run* failed, and report findings through the artifacts and the
-  index instead.
-- **A lock.** A person's run and the cron run must not interleave against one
-  store. A lock file in the run store, and the scheduled run yields to a human
-  one rather than the reverse.
+  ```toml
+  [[inventory]]
+  path = "/opt/inventory/core-switches/hosts.yaml"
+  zone_key = "data.category"
+  ```
 
-### What it does not change
+  If the field is renamed later, that is one line here and no release.
+- **`groups` is probably a no-op for netmapper, and is read anyway.** With one
+  group per device and groups meaning the vendor, a zone will never sensibly be
+  set at group level - "every Extreme switch in prod is in zone X" is not a true
+  sentence. So the group files are read defensively, to honour a `category` that
+  does appear there and to run the cross-check above, and the expectation is that
+  they contribute nothing. That expectation should be stated rather than assumed,
+  because it is the kind of thing that quietly stops being true.
+- **PyYAML becomes a dependency.** Fine on the jump host, which has the internal
+  pip mirror. Not free for the self-extracting bundle, which vendors nothing -
+  PyYAML joins netmiko and paramiko as "the jump host's own", and the unpacker
+  should say so the way it already reports whether it found fabric-weft.
+- **netmapper does not fetch.** No git, no network. It reads paths on disk. The
+  scheduled wrapper does the `git pull`, the same way it fetches the password
+  from the vault. netmapper stays a tool rather than a pipeline.
+- **The inventory is still being built, so netmapper must not become a reason
+  it cannot change.** Keys are configured, the platform is declared per source,
+  and nothing in netmapper requires a particular field to exist. The one thing
+  worth asking of it in return is that the zone vocabulary be closed (§5.3).
+- **An unexpected shape is a loud error**, naming the file and the key. An absent
+  zone field and an unparseable one look identical downstream, so the reader must
+  not let the second one pass as the first.
+- **Matching entries to real devices** is where the bugs will be: short name
+  versus FQDN, case, and a device whose inventory name differs from its
+  configured host name. Match on address as a second axis, and *report* a name
+  mismatch rather than silently preferring one - that disagreement is exactly what
+  this is for.
 
-Manual runs. `netmapper plan <seed>` keeps working exactly as now, which the
-owner asked for explicitly. Phase 0 is what makes the two coexist safely.
+**The field is mostly empty today.** That is the single most important fact
+about this phase, and §5.3 is where it is dealt with.
 
-**Size:** small in netmapper (flags, lock, quiet mode), and the rest is a
-wrapper script plus whatever the team's scheduler is.
+### 5.3 Zones: the concept, the plan, and reporting back
 
----
+**`data.category` is mostly empty today.** So there is no zone data to read yet,
+and that reorders the work: netmapper cannot draw zone plans until the field is
+populated, and populating it by hand across the whole estate is the kind of task
+that does not get finished.
 
-## 7. Phase 4 - publishing: retention and the index
+The way out is that **netmapper produces the worklist for filling it.** Phases 1
+and 2 ship in this order:
 
-### Two lifecycles, decided by where the files live
+1. the reader, and the coverage reporting below - which needs no zone data at all
+   and immediately answers *"which devices are in no zone, and which devices in
+   the inventory were never seen"*;
+2. that list, written as a file somebody can work from, not just a finding on a
+   drawing;
+3. the inventory gets filled, using it;
+4. zone plans light up, because the data is now there.
 
-The owner's call is that rendered artifacts go to the share, not to the server.
-That simplifies this, because the two things now have genuinely different
-lifetimes:
+netmapper is the tool that bootstraps the data netmapper needs. That is worth
+saying out loud, because it means step 1 has value on day one even though nobody
+can draw a zone plan yet.
 
-| | Where | Retention |
+#### What belongs in the field
+
+A proposal, since the vocabulary is open. Four rules:
+
+- **One value per device, and every device has one.** Not a list, to start. A
+  device with no zone is a *finding*, not a value - so "unzoned" never becomes a
+  legitimate-looking answer that hides a gap.
+- **A zone is a security or service zone, and nothing else.** Specifically not
+  location, not function, not vendor - netmapper already gets all three from
+  elsewhere: location from the host name, function from the `[roles]` patterns,
+  vendor from the Nornir group. A field that carries two ideas produces a mixture
+  of zone plans and site plans filed under one name.
+- **The vocabulary is closed and written down.** A declared list, so a typo is an
+  error rather than a brand-new zone with one member in it. Free-text zone fields
+  reliably grow `extranet`, `Extranet` and `extra-net` inside a year, and each of
+  those is a plan.
+- **The test for whether a value is really a zone: can you name the firewall
+  interface that fronts it?** If yes, it is a zone. If no, it is probably a
+  location or a role wearing a zone's clothes.
+
+That last rule is the useful one, and it is what makes the whole thing
+verifiable rather than merely declared. The zone vocabulary stops being invented
+and starts being *derived from the firewall configuration* - which is also the
+thing the firewall owner already maintains. And once netmapper can read the
+firewalls (phase 6), it can check the claim: every device in zone X should
+actually sit behind the interface that defines X, and one that does not is a
+finding worth reading.
+
+It also answers the branch question on its own. If each branch terminates on its
+own firewall interface or VPN endpoint, each branch is a zone. If every branch
+arrives behind one interface, they are one zone, and *location* - which is
+already in the host name - is what tells them apart.
+
+So a starter shape, to be filled in with the real names: one value per
+firewall-fronted zone, plus an explicit value for the backbone or fabric itself,
+which sits behind no firewall interface and is otherwise the one part of the
+estate that would end up unzoned by default. A separate management or
+out-of-band network, if there is one, is its own zone by the same test.
+
+#### Location stays out of the inventory
+
+Agreed, and netmapper does not need it there. For everything whose host name
+carries the site, netmapper already derives it and has done from the start.
+
+Firewalls and load balancers are the exception, because their names do not carry
+a site. **netmapper should infer their location from the network rather than ask
+the inventory for it:** a firewall cabled only to switches at `gx-11` is at
+`gx-11`. That is exactly the kind of inference this tool is built to make and to
+label - it would be marked as inferred, not asserted, the same way a role guessed
+from a name is drawn with a `?`. Where the evidence is ambiguous - a firewall
+genuinely spanning two sites - it stays unplaced and says so, which is the honest
+answer and one the plan already knows how to draw.
+
+The alternative, if that proves too loose in practice, is a `[[site]]` pattern in
+`netmapper.toml` for the firewall naming scheme. That mechanism already exists
+and is already how site labels get friendly names. Either way, nothing new goes
+into the shared inventory.
+
+#### Zones in the plan
+
+**Zones are a selection axis, not a grouping level.** The plan already groups by
+site and then by SPB area; a third nesting axis on one canvas is unreadable. So a
+zone plan is *the devices in zone X, grouped by site and area as usual*. The
+geometry code is untouched, and `--per-zone` reuses the same path `--per-site`
+already uses. A device in a neighbouring zone that is cabled into this one is
+still drawn, the way a cross-site link is drawn today.
+
+Zones limit **what is drawn**, not what is read: one nightly sweep rendered
+several ways. A per-zone *read* would multiply logins by the number of zones.
+
+#### Reporting back
+
+The highest-value, lowest-cost item in this plan, and - now that the field is
+empty - the part that has to ship first. Findings are already annotations on the
+plan, so most of this is new rules in an existing pattern:
+
+- **Coverage, every run, on the plan and on the index.** *"The inventory names
+  212 devices; this run read 198 of them; 14 named in the inventory were never
+  seen; 23 devices seen are in no zone."*
+- **The gap list as a file**, not only as a finding: the devices seen but not in
+  the inventory, and the devices in the inventory with no zone, in a form
+  somebody can actually work down. This is what makes §5.3's step 2 real.
+- **A device whose zone disagrees with its neighbours' zones.** Either the file
+  is stale or something is cabled somewhere surprising. Both are worth a look.
+- **A device named in a source but never seen.** Decommissioned, misnamed, or
+  unreachable - netmapper cannot tell which, and should say that rather than
+  pick.
+
+That turns this from "netmapper consumes the inventory" into "netmapper finds the
+holes in it", which is the argument for the source-of-truth direction generally.
+
+### 5.4 Scheduled runs
+
+**Credentials need no code.** `netmapper` already refuses anything
+password-shaped on disk, and already reads `NETMAPPER_PASSWORD` with
+`--no-prompt`. So the vault integration is a wrapper script and netmapper never
+learns what a vault is. The same wrapper does the inventory's `git pull`.
+
+**What unattended actually changes:**
+
+- `--confirm` is meaningless with nobody there to answer, which is why rule 3 of
+  §4 exists: `[dial]` becomes the only safety boundary.
+- An unattended run should be **opted into explicitly** - a flag or a config key
+  - rather than merely happening because cron called it.
+- `--continue` stays human-only. It merges two moments in time and warns about
+  it; unattended, nobody reads the warning.
+- **Exit codes.** `plan` exits 1 when something critical is on the plan, which
+  under cron means a mail every night until it is filtered. Needs a quiet mode:
+  succeed unless the *run* failed, and report findings through the artifacts and
+  the index.
+- **A lock**, so a person's run and the scheduled run cannot interleave against
+  one store. The scheduled one yields.
+- **`prod` and `lab` in the inventory are a labelling boundary, not a safety
+  boundary.** If a lab switch is cabled to production anywhere, the LLDP crawl
+  will walk into it whatever the inventory says, because discovery follows cables
+  and not files. The only thing that actually stops a nightly run entering the
+  lab is `[dial]`, or a scope limit. So the scheduled prod run should say so
+  explicitly rather than rely on reading only the prod sources - and it is worth
+  checking, on the first run, whether the crawl reaches anything in lab at all.
+
+### 5.5 Publishing: retention and the index
+
+Rendered artifacts go to the share, not the server. That gives two genuinely
+different lifetimes:
+
+| | Where | Kept |
 |---|---|---|
-| `run.json` | the server's run store | short: N nights, plus pinned runs forever. drift's input, the machine's business |
-| HTML / drawio / SVG | the share | tiered: nightly for a fortnight, weekly for a quarter, monthly kept, pinned kept |
+| `run.json` | the server's run store | short: N nights, plus labelled runs forever. drift's input, the machine's business |
+| HTML / drawio / SVG | the share | nightly for a fortnight, weekly for a quarter, monthly kept, labelled kept |
 
-**Serve the share. Keep one copy.** `--out-dir` already writes artifacts
-wherever it is pointed (`cli.py:581`). If the webserver served its own directory
-*and* the files were copied to the share, there would be two truths about which
-plans exist and the index would describe one of them.
+**Serve the share, keep one copy.** netmapper can already write artifacts
+wherever it is pointed. Serving the server's own directory *and* copying to the
+share would mean two truths about which plans exist.
 
-### The webserver is not netmapper's
-
-DESIGN §9 says no web server, and that holds. netmapper writes files and an
-index page; nginx (or IIS, or whatever is already there) serves the directory.
-A broken webserver then cannot produce a broken plan, and netmapper gains no
-dependency and no listening socket.
+**The webserver is not netmapper's.** netmapper writes files and an index page;
+whatever already serves files serves the directory. A broken webserver then
+cannot produce a broken plan, and netmapper gains no dependency and no listening
+socket.
 
 **Access control is a decision, not a detail.** A served plan carries every host
-name, serial, address and the whole topology, plus - after thread 3 - the
-firewall interfaces. On a share you inherit the share's ACLs; on an internal
-nginx the default outcome is no authentication at all. Settle this with whoever
-owns security *before* the first nightly run, not after. `anonymize` exists and
-is not the answer here: an anonymised zone plan is useless to the firewall team.
+name, address, serial and the whole topology - and, after phase 6, the firewall
+interfaces. On a share you inherit the share's permissions; on an internal
+webserver the default outcome is none at all. Settle this before the first
+nightly run. Anonymising is not the answer here: an anonymised zone plan is
+useless to the firewall team.
 
-### The index page
+**The index page** is what makes this a product rather than a directory of 40
+timestamped files. One new renderer, self-contained like the rest, listing: the
+runs with their bounds and whether they completed; the whole plan and each zone
+and site as links; the inventory coverage line; the findings; and - the thing
+actually worth reading daily - **what changed last night**. The drawings are what
+people ask for; the change list is what saves work.
 
-A directory of 40 timestamped HTML files is not a product. One new renderer,
-`render/index.py`, in the same style as the rest: self-contained, no CDN, no
-fetches.
+### 5.6 Check Point
 
-What it lists:
+See §6, which is the whole of it.
 
-- the runs, newest first, with their bounds, their trigger, and whether they
-  completed;
-- per run, the whole plan and each zone and site, as links;
-- **what changed last night** - the drift summary, inline. This is the thing
-  that is actually worth reading daily; the drawings are what people ask for,
-  and the change list is what saves work;
-- the inventory coverage line from §5;
-- the findings, folded by rule the way the HTML plan already folds them.
+### 5.7 Junos, then Cisco
 
-### Stable URLs versus 0019's names
+**Junos is written and has never met a device.** Its parsers were built from
+Juniper's own documentation and are labelled as such everywhere they surface. The
+inventory will, for the first time, give us a list of the Junos boxes to point a
+run at. Decision 0031 already names exactly what the first real session must
+confirm - the driver, the paging command, the column layouts, and whether this
+estate's boxes report the model string the code expects. That is short,
+high-value work and it should come **before** Cisco, because the code already
+exists and is currently unproven.
 
-0019 names every file `plan-<site>-<stamp>.<kind>` so several can sit in one
-share folder without colliding. A bookmark wants `/netmapper/latest`. These
-conflict mildly. Resolution: **the timestamped files stay the archive, and the
-index is the stable URL.** If a stable per-zone URL is wanted as well, write a
-`latest/` copy alongside rather than renaming the archive. Worth a decision
-record, because it is the kind of thing that gets "fixed" later by someone who
-has not read 0019.
-
-**Size:** the index is a medium piece of work - it is a new renderer, and
-getting it to be genuinely useful rather than a file listing is most of it.
-Retention is small. The access-control question is not engineering.
+**Cisco** needs parsers and captures like any new family, but unlike a firewall a
+Cisco switch *extends* the map rather than annotating it, and CDP would show us
+things LLDP does not. It is the platform that most improves coverage, and it is
+last only because nothing is blocked on it.
 
 ---
 
-## 8. Phase 5 - Check Point
+## 6. Firewalls
 
-Focus number one, and the firewall owner is behind it. 0011 dropped Check Point
-for the right reason at the time - nobody asked, and there was no capture - and
-its own closing line said either firewall "comes back in an afternoon if a
-firewall needs walking". That afternoon is now, with one correction: it is not
-an afternoon, because of the session layer.
+### What changed in my understanding
 
-### What netmapper gets from a firewall, honestly
+I previously wrote that a Check Point gateway cannot be found over LLDP at all,
+and that the inventory was therefore the only way to reach one. **That was
+wrong.** Gaia does do LLDP - Check Point calls the neighbours *peers* - so a
+firewall may well be reachable by the crawl netmapper already does.
 
-Not much topology, and that is fine. Expect: identity (host name, version,
-appliance model, serial), interfaces with their addresses and state, and the
-routing table. Expect **no neighbour discovery at all**. So:
+This matters, because it moves the inventory back to being what was originally
+asked of it: the **zone label**, and a list of devices for the cases discovery
+misses. It is not the only road to the firewalls.
 
-- A Check Point gateway is a **leaf that annotates the map, not a node that
-  extends it.** It will not find anything new.
-- What it contributes is exactly what a zone plan needs: *this is the boundary,
-  these are its interfaces, these are the networks behind each one.* The
-  switches behind it are what netmapper already draws well, and they are the
-  half that actually changes.
-- The current zone drawings presumably show the firewall's interfaces and
-  policy context. netmapper will give the interfaces. It will not give policy,
-  and should never try - that is not what this tool is.
+### The active/standby question, which is the real one
 
-### The blocker nobody has hit yet: paging and the read-only guard
+The cluster runs active/standby, and **only the active member sees LLDP peers**.
+The open question is the other direction: *does the switch see both members?*
 
-Gaia's clish disables paging with `set clienv rows 0`. That is a `set`.
+It matters because it decides what a firewall pair looks like on a plan:
 
-- netmapper's `commands.check()` requires every command to start with `show` or
-  `display` (`commands.py:47-85`). A `set` is refused.
-- fabric-weft's session layer has its own read-only guard (0002, 0017).
+- **If the switch reports both**, netmapper reaches both the way it reaches
+  anything else, and the standby is a device it can then try to log in to.
+- **If the switch reports only the active**, the standby is invisible to
+  discovery, and the only way it appears on a zone plan at all is because the
+  inventory names it. A zone plan that silently omits the standby firewall is
+  exactly the kind of confident, incomplete picture this tool exists not to
+  produce.
 
-The paging command is a **session setup** command, not a command netmapper
-sends, so it belongs to the platform profile in fabric-weft, next to VOSS's
-`terminal more disable`. But it needs a sanctioned path that is distinct from
-"commands netmapper may run", and it needs fabric-weft's guard to permit it
-deliberately rather than by accident. **This is a fabric-weft change and a
-decision there, and it is on the critical path for Check Point.** See Q8.
+**This is a two-command test on the estate and it settles the design.** On a
+switch in front of a firewall pair:
 
-Note what this does *not* loosen: the catalogue's `VERBS` guard stays exactly as
-it is. The three locks of 0002 are not being opened; one narrow, named,
-profile-owned setup command is.
+```
+show lldp neighbor
+```
 
-### The work, in order
+and the same on the switch facing the other member. What we need to know: do both
+cluster members appear, or only one? If only one, does it move when the cluster
+fails over?
 
-1. **Captures first.** 0010 and 0031 are unambiguous: no invented command
-   output. The firewall owner provides real output, anonymised, full tables
-   rather than trimmed ones (0031's note about second-page headers and footers
-   applies exactly). Until then nothing is written. See Q9.
-2. **Parsers in fabric-weft**, not here (0004, 0017, 0024). Note fabric-weft's
-   known defect from 0031: `parse()` is keyed on command text alone, and
-   `show version` and `show route` exist on several families with different
-   output. Check Point parsers get exported by name, as the ERS and Junos ones
-   are.
-3. **A Gaia session profile in fabric-weft**: netmiko driver, the paging
-   command of §8, and `verified=False` until a real box has been read.
-4. **`platforms/checkpoint.py`** here: `probe`, `identifies()`, `collect()`.
-   Small, and the interface is already the right shape.
-5. **`[dial]` and `[roles]`.** `netmapper.toml.example` currently ships
-   `never = ["fw-???-???*"]`, which is correct today and wrong the day this
-   lands. The example changes, and the superseding record says why.
-6. **Routes.** Same concern as the SRX in 0031: a gateway with a full table is
-   large. Start with the summary that 0026 already reads, and let `--with-routes`
-   carry prefixes. Do not write a parser for a table nobody has sent a capture
-   of.
+Until that is answered, the plan assumes **the standby may be invisible**, which
+is the safe assumption: it means the inventory stays load-bearing for firewalls,
+and it means a firewall pair gets drawn from two sources rather than one.
 
-### Model questions that are not details
+### What a firewall contributes to a plan
 
-- **ClusterXL.** Two members, one cluster, one virtual address. Does the plan
-  draw the cluster, the members, or both? The vIST pairing in `model.py` is the
-  nearest existing concept and is probably the right shape, but it is a model
-  decision. See Q5.
-- **VSX.** One appliance, many virtual systems, each with its own interfaces and
-  very plausibly its own zone. If this estate runs VSX, `Device` is the wrong
-  granularity and this is a genuine model change rather than a platform module.
-  See Q5.
-- **The management API.** Check Point has a REST management API that would hand
-  over interfaces, clusters and topology in one call, far more reliably than
-  scraping clish. It is also a flat contradiction of 0002 (SSH only), a second
-  credential, and a different trust model. **Recommendation: not for v1.** Worth
-  naming in the record as the thing that was considered and declined, because
-  somebody will ask.
+Not much topology, and that is fine. Expect identity, interfaces with their
+addresses and state, and the routing table - and **no useful crawling onward**,
+because what is behind a firewall is another zone by definition.
 
-**Size:** large, and gated on captures and on the fabric-weft paging decision.
-Not startable from this repository alone.
+What it contributes is exactly what a zone plan needs: *this is the boundary,
+these are its interfaces, these are the networks behind each one.* The switches
+behind it are what netmapper already draws well, and they are the half that
+actually changes.
 
----
+Worth saying to whoever reads the first zone plan: the current Visio zone
+drawings presumably show policy context too. netmapper will give the interfaces.
+It will not give rules, and should never try.
 
-## 9. Phase 6 - Cisco, and verifying Junos
+### The blocker nobody has hit yet
 
-Deliberately last.
+Gaia's shell disables output paging with `set clienv rows 0`. That is a `set`,
+and netmapper refuses any command that does not begin with `show` or `display` -
+as does the shared session layer.
 
-- **Cisco.** `VERBS` already allows `show`; IOS and NX-OS speak LLDP and CDP.
-  CDP is a new claim source and genuinely useful in this estate, since it will
-  see things LLDP does not. Needs parsers in fabric-weft and captures. A Cisco
-  switch, unlike a firewall, **does** extend the map, so this is the platform
-  that most improves coverage.
-- **Junos.** It is written and has never met a device (0031). The inventory will
-  name the Junos boxes, which means for the first time there is a list of them
-  to point a run at. 0031 names exactly what the first real session must
-  confirm - driver, `set cli screen-length 0`, the column shapes, the model
-  string. That is a short, high-value piece of work and it should happen before
-  Cisco, because the code is already there and currently unproven.
+This is legitimately a **session setup** command rather than a command netmapper
+sends, so it belongs in the platform profile next to the equivalent VOSS and
+Junos commands. But it needs a path that is explicitly separate from "commands
+netmapper may run", and it needs the shared library's guard to permit it
+deliberately rather than by accident.
+
+That is a change and a decision in **fabric-weft**, not here. It is no longer a
+coordination problem: fabric-weft is yours, GitHub is canonical, and everything
+that depends on it is your own project - so the decision and the push are the
+same person's. What is left is making the change, not agreeing who may.
+
+Note what it does *not* loosen: netmapper's own command guard stays exactly as
+it is.
+
+### Model questions
+
+- **Does the plan draw the cluster, the members, or both?** The existing vIST
+  pairing - two switches that are each other's partner - is the nearest concept
+  and is probably the right shape, but it is a model decision.
+- **VSX.** If this estate runs virtual systems, one appliance is many logical
+  firewalls, each very plausibly in its own zone. That makes a `Device` the wrong
+  granularity, which is a model change rather than a platform module - the
+  difference between phase 6 being large and being much larger. **[to confirm]**
+- **The management API.** Check Point has a REST API that would hand over
+  interfaces, clusters and topology far more reliably than reading command
+  output. It is also a flat contradiction of "SSH only", a second credential and
+  a different trust model. **Recommendation: not for v1**, named in the record as
+  considered and declined, because somebody will ask.
 
 ---
 
-## 10. Risks, in the order they will actually bite
+## 7. What is needed, and from whom
 
-1. **The inventory is stale and netmapper's plans inherit it.** Mitigated by §5
-   and by nothing else. If the coverage and disagreement findings are not built,
-   this plan makes a stale file authoritative and prints it nightly on a
-   webserver. Do not ship zones without the reporting.
-2. **Layout churn at nightly cadence.** Deterministic layout (0019) is what
-   makes two plans diffable, but one new access switch can re-wrap a tier (0038,
-   0041) and move the whole picture. Nobody noticed at audit cadence. Nightly,
-   someone will report it as a bug. Layout stability under small membership
-   changes is real work, and it is not in this plan - it should be a decision
-   taken knowingly, now, rather than a surprise.
-3. **Served plans are an exposure change** (§7). Not engineering, and not
-   optional.
-4. **PyYAML in the bundle** (§4). Fine on the jump host with the mirror, a dead
-   end on a host without it. The unpacker must say so clearly.
-5. **Scope creep into monitoring.** The moment there is a web page, people will
-   want red/green, history and alerting. This is not an NMS, there is monitoring
-   already, and the line should be stated in the record before the first request
-   arrives.
-6. **Thread 3 is not startable here.** Check Point needs captures from the
-   firewall owner and a decision in fabric-weft. Threads 1 and 2 are not blocked
-   by it and should not wait for it.
+This is the critical path. Code cannot be written against output nobody has seen:
+the rule in this project is that invented command output is never acceptable, and
+a parser built from documentation gets labelled as unproven everywhere it
+surfaces. That rule is why Junos is still marked "read it, do not act on it".
 
----
+### Captures
 
-## 11. Order of work
+Per platform, from one real device each. **Anonymised is fine** - no real MACs or
+addresses are needed. What matters is the header, the footer, the column layout,
+and one row of every kind the table can produce. **Full tables, not trimmed
+ones**: what breaks a parser is the second-page header, the continuation line and
+the "Total entries" footer, none of which appear in a five-row sample.
 
-Phases 0, 1 and 2 are useful immediately, manually, with no server, no cron and
-no service account. That is where to start regardless of how the credential and
-capture questions go.
-
-| | Phase | Blocked on |
+| Platform | From | What |
 |---|---|---|
-| 1 | **0** - run identity | nothing |
-| 2 | **1** - inventory reader | Q1 (the schema) |
-| 3 | **2** - zones + inventory reporting | phase 1 |
-| 4 | **3** - scheduled runs | service account, vault, SOC window |
-| 5 | **4** - retention + index | phase 0, phase 3 |
-| 6 | **5** - Check Point | captures, fabric-weft paging decision |
-| 7 | **6** - Junos verification, then Cisco | a reachable box; captures |
+| **Check Point** | the firewall owner | version / system info; interfaces with addresses and state; the LLDP peers table; the routing table; and whatever Gaia's own hardware or asset command is. From **both** an active and a standby member, so we can see the difference. |
+| **Juniper** | whoever runs the SRXes | `show version`, `show interfaces terse`, `show lldp neighbors` - from a real box, to replace documentation-derived fixtures that have never been checked |
+| **Cisco** | later | version, interfaces, LLDP and CDP neighbour tables |
+| **Switches** | - | one `show lldp neighbor` from a switch facing each firewall cluster member, for the §6 test |
+| **ERS** | - | still outstanding from before: full `show mac-address-table` and `show arp-table`, which is what would let `find` work on the access layer |
 
-In parallel, and not optional: the superseding records for 0014 and 0021 before
-their phases land, not after.
+### Answers
+
+The zone vocabulary (§5.3), which is the one thing blocking zone plans; the
+service account and its vault entry; whether it reaches the firewalls at all or that
+needs a second credential; the SOC's view on a nightly sweep; and the questions
+in §9.
 
 ---
 
-## 12. Questions
+## 8. Risks
 
-Ordered by how much is riding on them. The first one blocks real work.
+1. **A stale inventory becomes authoritative.** This plan takes a file that is
+   known to be incomplete and publishes conclusions from it nightly. The
+   reporting in §5.3 is the entire mitigation. **Do not ship zones without it.**
+2. **The picture moves between nightly runs.** Deterministic layout is what makes
+   two plans comparable, but one new access switch can re-wrap a row and shift
+   the whole drawing. Nobody noticed at audit cadence; at nightly cadence someone
+   will report it as a bug. Worth deciding knowingly now rather than being
+   surprised.
+3. **Published plans are an exposure change.** Not engineering, and not optional.
+4. **A standby firewall silently missing from a zone plan** (§6). The test closes
+   this; until then it is the reason the inventory stays load-bearing.
+5. **Scope creep into monitoring.** The moment there is a web page, someone will
+   want red/green and alerting. The line belongs in the record before the first
+   request arrives.
+6. **Check Point is not startable from this repository.** It needs captures and a
+   decision in fabric-weft. Phases 1-5 are not blocked by it and should not wait.
 
-**Q1 - The YAML schema, and one real file.** I cannot write the reader against
-a shape I have not seen. What I need: one real file per distinct shape
-(anonymised is fine), the exact key that carries the zone, and whether the shape
-is the same across all the repositories or whether each has its own. If the
-shapes differ, say how many there are - that is the difference between one
-reader and a reader per source.
+---
 
-**Q2 - Which repositories, and where are they on the jump host?** Paths, and
-who keeps them up to date. Also: is a device ever in two of them, and if so
-which wins?
+## 9. Decision records this needs
 
-**Q3 - What is the zone vocabulary?** The actual list of zone names, and whether
-a device's zone is a single value or can be a list. Also whether "zone" is the
-only axis the team wants plans along, or whether there is a second one in the
-YAML already worth supporting (tenant, customer, stage).
+Written alongside the phases, not afterwards. Most of what looks arbitrary in
+this repository is load-bearing, and the next person needs the reasons.
 
-**Q4 - A device in two zones: draw it on both plans, or is that an error in the
-inventory?** Drawing it on both is my assumption, since element ids stay stable
-and drawio diffing still works. Confirm.
-
-**Q5 - Check Point: ClusterXL and VSX.** Does the estate run clusters, and does
-it run VSX or virtual systems? VSX changes the model rather than adding a
-platform, so this one decides whether phase 5 is medium or large.
-
-**Q6 - Firewall credentials.** Does the service account reach the firewalls at
-all, or is that a separate account with separate approval? If separate, netmapper
-needs more than one credential per run, which it has never had and which is a
-design change worth knowing about early.
-
-**Q7 - Inventory roots and hop distance.** An inventory-supplied root that
-nothing reported: dial it anyway at distance 0, or leave it unplaced and refuse
-it the way `_unplaced_gate` refuses an unreachable fabric member? My inclination
-is to dial it - it was explicitly listed, which is stronger evidence than a hop
-count - and to mark it on the plan as reached from the inventory rather than
-from the network. Confirm, because it affects what `--depth` means.
-
-**Q8 - fabric-weft: who makes the paging decision?** Gaia needs
-`set clienv rows 0`, and both read-only guards will refuse it today. This is a
-change and a decision record in fabric-weft, and QUESTIONS.md #1 still does not
-say which repository is canonical or who may push to it. Check Point is blocked
-on this.
-
-**Q9 - Check Point captures.** From the firewall owner, per command, full tables.
-Which commands depends on Q5, but at minimum: version, interfaces, routes, and
-whatever Gaia's own asset/hardware command is. Anonymised is fine; what matters
-is the header, the footer, the column layout, and one row of every kind the
-table can produce.
-
-**Q10 - The SOC window and the schedule.** Still open from QUESTIONS.md #2, and
-now it matters: what hour, how often, and does the SOC need telling in advance
-that a service account will open 200 sessions from one host nightly.
-
-**Q11 - Access control on the served directory** (§7). Who decides, and is
-there an existing internal pattern to follow.
+| | |
+|---|---|
+| supersedes **0014** | the inventory as an input, with the replacement principle and the four rules of §4 |
+| supersedes **0021** | unattended runs: service account, vault, the hours, and `[dial]` as the only remaining safety boundary |
+| amends **0011** | Check Point and Cisco are in scope after all |
+| new | the inventory: its shape, its sources, and what netmapper does when they disagree |
+| new | zones as a selection axis rather than a grouping level |
+| new | run identity: bounds and completeness recorded, and what drift may compare |
+| new | retention, the two lifecycles, and the published directory |
+| new | Check Point: what is read, what is not, and how a cluster is drawn |

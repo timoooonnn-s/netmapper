@@ -267,6 +267,7 @@ class Discovery:
         links = self._links()
         info.finished = _now()
         info.stopped = self.stopped
+        info.bounds = self.options.bounds
         info.counts = _counts(self.index.devices, links)
         return Plan(run=info, devices=devices, links=links, findings=self._findings())
 

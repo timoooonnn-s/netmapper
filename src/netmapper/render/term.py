@@ -20,7 +20,7 @@ from collections.abc import Iterable, Sequence
 from ..drift import Drift
 from ..layers import guessed_role, speed_word
 from ..locate import Answer
-from ..model import Device, Finding, Plan, Status
+from ..model import Device, Finding, Plan, RunInfo, Status
 from ..scope import Candidate
 from ..site import Placement
 
@@ -194,9 +194,12 @@ def _fabric_words(device: Device) -> str:
 def drift_report(drift: Drift) -> str:
     """What changed, grouped by kind, in the order a reader wants it."""
     header = f"drift {drift.previous_run} -> {drift.current_run}"
+    # What was passed over, before what was found: a reader who is about to be
+    # told that nothing changed should already know which run that is against.
+    passed = [f"{INDENT}skipped {run_id}: {why}" for run_id, why in drift.skipped]
     if drift.quiet:
-        return f"{header}\n   nothing changed"
-    lines = [header, ""]
+        return "\n".join([header, *passed, f"{INDENT}nothing changed"])
+    lines = [header, *passed, ""]
     for change in drift.changes:
         lines.append(f"[{change.kind}] {change.title}")
         if change.detail:
@@ -231,13 +234,30 @@ def find_answer(answer: Answer) -> str:
     return "\n".join(lines)
 
 
-def runs(run_ids: Sequence[str], base: str) -> str:
-    if not run_ids:
+def runs(stored: Sequence[RunInfo], base: str) -> str:
+    """The stored runs, with what tells one from another.
+
+    A bare list of timestamps was enough while a person made every run by hand.
+    Once a scheduler makes most of them, the questions are "which of these is
+    the audit", "which one did not finish" and "which of these is comparable" -
+    so the trigger, the label and an incomplete marker are on the line.
+    """
+    if not stored:
         return f"no runs under {base}"
     lines = [f"runs under {base}"]
-    lines.extend(f"{INDENT}{run_id}" for run_id in run_ids)
+    for info in stored:
+        parts = [info.run_id]
+        if info.trigger != "manual":
+            parts.append(info.trigger)
+        if info.label:
+            parts.append(f'"{info.label}"')
+        if not info.complete:
+            parts.append(f"incomplete: {info.stopped}")
+        if info.continued_from:
+            parts.append(f"continued from {info.continued_from}")
+        lines.append(f"{INDENT}{'   '.join(parts)}")
     lines.append("")
-    lines.append(f"latest: {run_ids[-1]}")
+    lines.append(f"latest: {stored[-1].run_id}")
     return "\n".join(lines)
 
 

@@ -264,6 +264,69 @@ def test_drift_reports_the_cables_that_appeared(
     assert "link-gone" not in out  # a renamed device is not a lost cable
 
 
+def test_a_narrow_manual_run_does_not_become_the_next_baseline(
+    estate: BuildEstate, plans: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The failure this phase exists for, driven end to end.
+
+    Two sweeps with a one-login look between them. Without the baseline rules
+    the third run is compared against the second, and drift reports the whole
+    estate as having vanished and come back.
+    """
+    before = {host: folder.replace("lab6", "lab2") for host, folder in LAB.items()}
+    run(["plan", SEED], plans, estate(before))
+    run(["plan", SEED, "--scope", "seed"], plans, estate(dict(LAB)))
+    run(["plan", SEED], plans, estate(dict(LAB)))
+    capsys.readouterr()
+
+    assert run(["drift"], plans) == 1
+    out = capsys.readouterr().out
+
+    assert "skipped" in out
+    assert "it was run with different limits" in out
+    assert "device-gone" not in out  # nothing vanished; the narrow run was passed over
+    assert "link-new" in out  # and the real change is still reported
+
+
+def test_drift_can_be_told_to_compare_a_run_it_would_have_skipped(
+    estate: BuildEstate, plans: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`--against` is somebody saying which two plans they mean. It is obeyed."""
+    before = {host: folder.replace("lab6", "lab2") for host, folder in LAB.items()}
+    run(["plan", SEED], plans, estate(before))
+    run(["plan", SEED, "--scope", "seed"], plans, estate(dict(LAB)))
+    runs = RunStore(plans).list_runs()
+    capsys.readouterr()
+
+    assert run(["drift", "--run", runs[1], "--against", runs[0]], plans) == 1
+    assert "skipped" not in capsys.readouterr().out
+
+
+def test_drift_says_what_it_passed_over_when_nothing_is_comparable(
+    estate: BuildEstate, plans: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """ "There is one run" and "none of nine asked your question" differ."""
+    run(["plan", SEED, "--scope", "seed"], plans, estate(dict(LAB)))
+    run(["plan", SEED], plans, estate(dict(LAB)))
+    capsys.readouterr()
+
+    assert run(["drift"], plans) == 2
+    err = capsys.readouterr().err
+    assert "no earlier run can be compared" in err
+    assert "--against" in err
+    assert "different limits" in err
+
+
+def test_a_run_records_the_limits_it_ran_with(lab: Estate, plans: Path) -> None:
+    """Whatever the caller passed, the run's own account comes from the options."""
+    run(["plan", SEED, "--depth", "1", "--scheduled", "--label", "nightly"], plans, lab)
+    info = RunStore(plans).load_info(RunStore(plans).list_runs()[-1])
+
+    assert info.bounds.max_hops == 1
+    assert info.trigger == "scheduled"
+    assert info.label == "nightly"
+
+
 # -------------------------------------------------------------- without a layer
 
 

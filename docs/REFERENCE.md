@@ -30,6 +30,8 @@ A device it never managed to read is still on the plan, with the reason.
 | `--scope WORD` | one word for a set of limits: `seed`, `fabric`, `site` or `estate`. Every other flag still wins |
 | `--confirm` | ask before each wave of logins: `y` this one, `a` all the rest, `n` stop and keep what was read, `l` list them |
 | `--for TIME` | open no new sessions after `90s`, `5m`, `1h`. What was read is still written |
+| `--label TEXT` | name this run, so it can be found later and kept: `--label "before the core swap"` |
+| `--scheduled` | a scheduler started this run, not a person. Recorded on the run; it changes nothing about what the run does |
 
 **`--dry-run` is the first run to do on a network you have not mapped.** The
 list it prints comes from the same code that does the dialling, so it is not a
@@ -302,7 +304,31 @@ against an external source of truth.
 | flag | what it does |
 |---|---|
 | `--run WHICH` | the newer run. Default `latest` |
-| `--against WHICH` | the older run. Default: the one before the newer one |
+| `--against WHICH` | the older run. Default: the newest run that may be compared - see below |
+
+### Which run it compares against
+
+Not simply the run before, which is a trap as soon as anything but a person
+makes runs. Two kinds of stored run are no use as a baseline, and both are
+**skipped**, with the reason printed above the report:
+
+| skipped | why |
+|---|---|
+| a run that did not finish | a diff against it reports every device it never reached as having vanished, and then as having come back next time |
+| a run that asked a different question | a `--scope seed` look at one switch and a sweep of the estate are both correct plans; comparing them is not a comparison |
+
+"The same question" means **the same seed and the same coverage**: the hop
+limits, the session cap, the area and site filters, the dial patterns, whether
+the fabric was read, whether endpoints were drawn and whether routes were kept.
+Workers, pace and the time budget are not part of it - they change how long a
+run takes, not what it is allowed to reach (0044).
+
+Every run carries the limits it ran with, so this needs nothing of you.
+`netmapper runs` shows them, and `--against RUN` compares any two plans you
+name, skipping nothing: typing a run id is saying which two you mean.
+
+If nothing is comparable, `drift` says so and names what it passed over, which
+is a different message from "this is the only run there is".
 
 It reports devices and links that appeared or vanished, a device that was
 renamed (matched by system id, so a rename is a rename and not a death and a
@@ -328,7 +354,9 @@ caught: a typo is an error here, before anybody logs in to anything.
 
 ## `netmapper runs`
 
-The stored runs, oldest first, out of the run store (`plans/` by default).
+The stored runs, oldest first, out of the run store (`plans/` by default). Each
+line carries what tells one run from another: its id, whether a scheduler made
+it, the `--label` it was given, whether it finished, and what it carried on from.
 
 ## `netmapper show [DEVICE]`
 

@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .model import Plan, plan_from_jsonable, plan_to_jsonable
+from .model import Plan, RunInfo, plan_from_jsonable, plan_to_jsonable, run_from_jsonable
 
 RUN_ID_FORMAT = "%Y-%m-%dT%H-%M-%S"
 UNSAFE_IN_NAME = re.compile(r"[^A-Za-z0-9._-]+")
@@ -21,6 +22,25 @@ UNSAFE_IN_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
 class StoreError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class Baseline:
+    """Which stored run `drift` should compare against, and what it passed over.
+
+    The skipped list is the point of this class. A baseline chosen silently is
+    a baseline nobody can check, and both ways the choice goes wrong look the
+    same from the outside - like an enormous amount of drift rather than like a
+    mistake. One run did not finish, so half the estate is "missing"; or one
+    run asked a different question, so a single-switch look compared against a
+    sweep reports the whole network vanishing.
+
+    So the choice is reported with the answer, always, including when nothing
+    was skipped.
+    """
+
+    plan: Plan | None = None
+    skipped: tuple[tuple[str, str], ...] = ()  # (run id, why it was not used)
 
 
 def new_run_id(now: datetime | None = None) -> str:
@@ -113,11 +133,55 @@ class RunStore:
             raise StoreError(f"cannot read {path}: {exc}") from exc
         return plan_from_jsonable(raw)
 
-    def previous_to(self, run_id: str) -> Plan | None:
-        """The run immediately before this one, for drift. None if it is the first."""
-        runs = self.list_runs()
-        earlier = [r for r in runs if r < run_id]
-        return self.load(earlier[-1]) if earlier else None
+    def load_info(self, run_id: str) -> RunInfo:
+        """One run's own record, without rebuilding its devices.
+
+        `baseline_for` may have to look past several runs to find a usable one,
+        and a snapshot is a megabyte or more of devices that none of that
+        needs - so this parses the file and builds the run block alone.
+        """
+        path = self.run_dir(run_id) / "run.json"
+        try:
+            raw = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise StoreError(f"cannot read {path}: {exc}") from exc
+        return run_from_jsonable(raw)
+
+    def baseline_for(self, current: Plan) -> Baseline:
+        """The newest earlier run that drift may honestly compare against.
+
+        Not simply the previous run, which is what this used to be and which is
+        a trap once anything but a person starts making runs. Two kinds of
+        stored run are no use as a baseline:
+
+        *One that did not finish.* Its plan is marked incomplete and says so
+        (0036), but a diff against it reports every device it never reached as
+        having vanished, and then as having come back the next night.
+
+        *One that asked a different question.* A manual look at one switch and
+        a nightly sweep of the estate are both correct plans; comparing them is
+        not a comparison. `RunInfo.comparable_to` is where that is decided.
+
+        Both are skipped rather than refused, and what was skipped comes back
+        with the answer so the report can say so.
+        """
+        skipped: list[tuple[str, str]] = []
+        earlier = [run for run in self.list_runs() if run < current.run.run_id]
+        for run_id in reversed(earlier):
+            try:
+                info = self.load_info(run_id)
+            except StoreError as problem:
+                skipped.append((run_id, str(problem)))
+                continue
+            if not info.complete:
+                skipped.append((run_id, f"it did not finish: {info.stopped}"))
+                continue
+            why = current.run.comparable_to(info)
+            if why:
+                skipped.append((run_id, why))
+                continue
+            return Baseline(plan=self.load(run_id), skipped=tuple(skipped))
+        return Baseline(plan=None, skipped=tuple(skipped))
 
     def artifact_path(
         self, plan: Plan, site: str, suffix: str, out_dir: Path | None = None

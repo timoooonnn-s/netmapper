@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from enum import StrEnum
 from typing import Any, Self
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 class Source(StrEnum):
@@ -332,6 +332,73 @@ class Finding:
 SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
 
 
+def _seed_key(seed: str) -> str:
+    """A seed as a comparison key. An address or a name, typed by a person."""
+    return seed.strip().lower()
+
+
+@dataclass(frozen=True)
+class Bounds:
+    """The limits one run was given - the question it was asked.
+
+    A hop count, a site filter or a dial pattern is not a fact about the
+    network; it is a fact about what somebody asked for. `drift` compares
+    answers, so it has to know the two runs answered the *same* question: a
+    sweep of the estate and a one-login look at a single switch are both
+    correct plans, and comparing them reports the whole network vanishing.
+
+    The run already prints all of this before it opens a session (0036). This
+    is the same numbers, written down, because a limit nobody recorded is a
+    limit nobody can account for afterwards.
+
+    Derived from `scope.Options` and from nothing else, so there is one
+    definition of what a run's limits were.
+    """
+
+    max_hops: int | None = None
+    expand_hops: int = 2
+    max_sessions: int = 200
+    read_fabric: bool = True
+    seed_site_only: bool = False
+    with_endpoints: bool = False
+    keep_routes: bool = False
+    areas: tuple[str, ...] = ()
+    sites: tuple[str, ...] = ()
+    dial_only: tuple[str, ...] = ()
+    dial_never: tuple[str, ...] = ()
+    # On the record, and deliberately not in `coverage` below: these three
+    # change how long a run takes, not what it is allowed to reach. A budget
+    # that went unspent changed nothing, and one that was spent stopped the
+    # run - which `RunInfo.complete` already catches.
+    budget_seconds: float = 0.0
+    workers: int = 4
+    pace: float = 0.0
+
+    @property
+    def coverage(self) -> tuple[Any, ...]:
+        """The part of the limits that decides *which devices can be on a plan*.
+
+        Two runs with an equal coverage key asked the same question, so a
+        difference between them is the network having changed. That is the
+        whole purpose of this class, and the reason it is compared as a key
+        rather than field by field: a new limit added to this dataclass and
+        forgotten here would silently widen what drift is willing to compare.
+        """
+        return (
+            self.max_hops,
+            self.expand_hops,
+            self.max_sessions,
+            self.read_fabric,
+            self.seed_site_only,
+            self.with_endpoints,
+            self.keep_routes,
+            self.areas,
+            self.sites,
+            self.dial_only,
+            self.dial_never,
+        )
+
+
 @dataclass
 class RunInfo:
     """What this run was, so a plan can say where it came from."""
@@ -353,10 +420,34 @@ class RunInfo:
     # The run this one carried on from, if it did: `--continue` (0043). The
     # chain is kept so a plan can say it is not one sweep of the estate.
     continued_from: str = ""
+    # The limits this run was given. Set by `Discovery` from the options it
+    # actually ran with, so it is the run's own account of itself.
+    bounds: Bounds = field(default_factory=Bounds)
+    # Who started it: a person, or a scheduler. Not part of whether two runs
+    # may be compared - the bounds decide that - but it is what retention and
+    # the index need, and "was that you at 03:12?" has a better answer with it.
+    trigger: str = "manual"  # manual | scheduled
+    # A name somebody gave this run, so it can be found and kept: "before the
+    # core swap", "2026-Q4 audit". Retention keeps a labelled run.
+    label: str = ""
 
     @property
     def complete(self) -> bool:
         return not self.stopped
+
+    def comparable_to(self, other: RunInfo) -> str:
+        """Empty when `other` may be used as this run's baseline, else why not.
+
+        Two conditions, and both are about the question rather than the answer.
+        A plan is a walk out from one switch (0043), so two walks from
+        different seeds cover different estates. And two walks under different
+        limits answered different questions, however similar they look.
+        """
+        if _seed_key(self.seed) != _seed_key(other.seed):
+            return f"it started from {other.seed or 'an unknown seed'}, not {self.seed}"
+        if self.bounds.coverage != other.bounds.coverage:
+            return "it was run with different limits"
+        return ""
 
 
 @dataclass
@@ -432,6 +523,7 @@ def _build(cls: type, raw: Any) -> Any:
 
 _ENUMS: dict[str, type[StrEnum]] = {"Source": Source, "Status": Status, "Role": Role}
 _NESTED: dict[str, type] = {
+    "Bounds": Bounds,
     "Evidence": Evidence,
     "Port": Port,
     "Bundle": Bundle,
@@ -458,13 +550,20 @@ def _coerce(annotation: Any, raw: Any) -> Any:
         if text.startswith(name):
             return enum_cls(raw)
     for name, nested in _NESTED.items():
-        if text.startswith(f"list[{name}"):
-            return [_build(nested, item) for item in raw]
-        if text.startswith(f"tuple[{name}"):
-            return tuple(_build(nested, item) for item in raw)
+        if text.startswith((f"list[{name}", f"tuple[{name}")):
+            items = [_build(nested, item) for item in raw]
+            return items if text.startswith("list[") else tuple(items)
+        if text == name:  # a bare nested dataclass, as `RunInfo.bounds` is
+            return _build(nested, raw)
     if text.startswith("tuple["):
         return tuple(raw)
     return raw
+
+
+def run_from_jsonable(raw: dict[str, Any]) -> RunInfo:
+    """Just the run block of a snapshot, for a caller that needs no devices."""
+    run: RunInfo = _build(RunInfo, raw["run"])
+    return run
 
 
 def plan_from_jsonable(raw: dict[str, Any]) -> Plan:

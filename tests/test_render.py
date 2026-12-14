@@ -415,7 +415,13 @@ def test_find_says_when_it_found_nothing() -> None:
 
 
 def test_runs_names_the_latest() -> None:
-    text = term.runs(["a", "b"], "plans")
+    text = term.runs(
+        [
+            RunInfo(run_id="a", started=""),
+            RunInfo(run_id="b", started="", trigger="scheduled", label="nightly"),
+        ],
+        "plans",
+    )
     assert text.endswith("latest: b")
     assert "no runs" in term.runs([], "plans")
 
